@@ -4,13 +4,17 @@ use super::Config;
 use crate::{Error, Result};
 
 /// Loads and saves [`Config`] at the platform config dir
-/// (`~/.config/patchbay`, `%APPDATA%\patchbay`, `~/Library/Application Support/...`).
+/// (`~/.config/patchbay`, `%APPDATA%\patchbay`, `~/Library/Application Support/...`),
+/// or at the path in the `PATCHBAY_CONFIG` environment variable.
 pub struct ConfigStore {
     path: PathBuf,
 }
 
 impl ConfigStore {
     pub fn default_location() -> Result<Self> {
+        if let Some(path) = std::env::var_os("PATCHBAY_CONFIG") {
+            return Ok(Self::at(path));
+        }
         let dirs = directories::ProjectDirs::from("", "", "patchbay")
             .ok_or_else(|| Error::Config("no home directory".into()))?;
         Ok(Self {

@@ -1,6 +1,9 @@
+use std::time::Duration;
+
 use uuid::Uuid;
 
-use crate::ssh::session::OutputLine;
+use crate::SecretKind;
+use crate::ssh::OutputLine;
 
 /// One "run this command on these servers" request.
 pub type JobId = Uuid;
@@ -25,6 +28,7 @@ pub enum ExecEvent {
         job: JobId,
         server: Uuid,
         status: RunStatus,
+        duration: Duration,
     },
     /// All servers of the job are done.
     JobDone {
@@ -37,6 +41,19 @@ pub enum RunStatus {
     Success,
     ExitCode(u32),
     Failed(String),
+    /// Server rejected the credentials (a cached password is wrong, ...).
+    AuthFailed(String),
     Cancelled,
     TimedOut,
+    /// The user must accept the server's host key, then the run can be retried.
+    HostKeyUnknown {
+        fingerprint: String,
+        key: String,
+    },
+    /// The server's key changed. Never auto-retried.
+    HostKeyChanged {
+        fingerprint: String,
+    },
+    /// A password / passphrase is needed, then the run can be retried.
+    NeedsSecret(SecretKind),
 }

@@ -10,7 +10,14 @@ pub enum Message {
     /// Checkbox on a server row: add/remove from the broadcast selection.
     ServerToggled(Uuid, bool),
     SelectAll(bool),
-    /// Run a predefined command on the focused server or the selection.
+    /// Run a predefined command (on the focused server for now).
     RunCommand(Uuid),
     Exec(ExecEvent),
+
+    // Dialogs
+    ConfirmRun,
+    AcceptHostKey,
+    SecretChanged(String),
+    SubmitSecret,
+    CloseDialog,
 }

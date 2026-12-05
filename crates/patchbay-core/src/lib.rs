@@ -13,4 +13,4 @@ pub mod error;
 pub mod exec;
 pub mod ssh;
 
-pub use error::{Error, Result};
+pub use error::{Error, Result, SecretKind};

@@ -37,15 +37,18 @@ Patchbay/
 │   │   │   │   ├── auth.rs       # agent / key file / password → credentials
 │   │   │   │   └── known_hosts.rs# host-key verification (TOFU, changed key = hard fail)
 │   │   │   └── exec/
+│   │   │       ├── run.rs        # one command on one server -> ExecEvents
+│   │   │       ├── command.rs    # remote command line (sudo wrapping, quoting)
 │   │   │       ├── executor.rs   # fan-out with bounded parallelism, cancellation
 │   │   │       └── events.rs     # ExecEvent stream the GUI renders
-│   │   └── tests/config.rs
+│   │   └── tests/                # config.rs, ssh_live.rs (real sshd)
 │   └── patchbay-app/             # binary `patchbay`: iced GUI
 │       └── src/
 │           ├── main.rs
 │           ├── app.rs            # App state + update()
 │           ├── message.rs        # all UI messages
-│           └── views/            # servers | commands | output panes
+│           └── views/            # servers | commands | output panes, dialogs
+├── scripts/dev-sshd.sh           # local throwaway sshd + demo config for GUI testing
 ├── examples/patchbay.example.toml
 ├── docs/IMPLEMENTATION_PLAN.md
 └── .github/workflows/ci.yml      # fmt, clippy, test on Linux/Windows/macOS
@@ -79,19 +82,28 @@ and leaves the door open for a `patchbay` CLI later.
 
 ## 4. Phases
 
-### Phase 1 – Skeleton ✅ (this commit)
+### Phase 1 – Skeleton ✅
 - Cargo workspace, core/app split, config model + TOML store with tests.
 - iced window with the three panes, loading servers/commands from config.
 - CI on all three OSes.
 
-### Phase 2 – SSH to a single server
+### Phase 2 – SSH to a single server ✅
 - `Session::connect`: TCP connect with timeout → host-key check → authenticate.
-- Auth order: ssh-agent (Pageant on Windows) → key file (`~` expanded) → password.
-- `known_hosts.rs`: read `~/.ssh/known_hosts` + Patchbay's own file; unknown key →
-  `HostKeyStatus::Unknown` shown to the user with SHA256 fingerprint; changed key → refuse.
-- `Session::exec`: open channel, run script, stream stdout/stderr line by line, return exit status.
-- **Done when:** clicking a server and a command runs it and shows live output.
-- Tests: integration test against a throwaway `sshd` in Docker (CI Linux only).
+- Auth: ssh-agent (OpenSSH agent / Pageant on Windows), key file (`~` expanded,
+  encrypted keys ask for the passphrase), password.
+- `known_hosts.rs`: reads `~/.ssh/known_hosts` (never modified) + Patchbay's own
+  `known_hosts` next to the config file. Unknown key → dialog with SHA256 fingerprint;
+  changed key → refused, no override.
+- `Session::exec`: streams stdout/stderr line by line (`\r` progress lines handled),
+  stdin closed so commands can't hang waiting for input, exit status / signal reported.
+- `sudo = true` runs `sudo -n sh -c '<script>'` (fails fast if sudo needs a password).
+- `exec::run_on_server` turns one run into an `ExecEvent` stream; GUI shows live output,
+  status, duration, and dialogs for confirmation, host key and password/passphrase
+  (kept in memory only until phase 4).
+- Tests: `tests/ssh_live.rs` starts a throwaway unprivileged `sshd` (Linux/macOS) and
+  covers TOFU, changed host key, encrypted key, wrong passphrase, refused connection,
+  stdout/stderr/exit code. `scripts/dev-sshd.sh` does the same for manual GUI testing.
+- Not covered by automated tests yet: ssh-agent auth, password auth, Windows agent.
 
 ### Phase 3 – Executor & broadcast
 - `Executor::run`: one tokio task per server, `Semaphore(max_parallel)`,
@@ -104,7 +116,8 @@ and leaves the door open for a `patchbay` CLI later.
 ### Phase 4 – Management UI & secrets
 - Add / edit / delete servers and commands in the GUI (forms + validation), saved via `ConfigStore`.
 - "Test connection" button.
-- Passwords / key passphrases / sudo passwords stored in the OS keyring (service `patchbay`, key = server id).
+- Passwords / key passphrases / sudo passwords stored in the OS keyring (service `patchbay`, key = server id),
+  replacing the in-memory cache from phase 2.
 - `sudo` handling: prefer `sudo -n` (NOPASSWD); otherwise `sudo -S` and write the password
   from the keyring to stdin, never into the command line.
 - Tag filter and "select by tag".

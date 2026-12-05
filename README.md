@@ -5,7 +5,7 @@ Native desktop app for Linux, Windows and macOS, written in Rust ([iced](https:/
 
 ## Status
 
-Early skeleton – see [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md).
+Single-server mode works (phase 2). See [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md).
 
 ## Development
 
@@ -15,4 +15,12 @@ cargo test --workspace         # run tests
 ```
 
 Copy [`examples/patchbay.example.toml`](examples/patchbay.example.toml) to your config directory
-(`~/.config/patchbay/patchbay.toml` on Linux) to get some servers and commands into the UI.
+(`~/.config/patchbay/patchbay.toml` on Linux) to get some servers and commands into the UI,
+or point `PATCHBAY_CONFIG` at any config file.
+
+To try it without real servers, start a throwaway local sshd with a demo config:
+
+```bash
+scripts/dev-sshd.sh
+PATCHBAY_CONFIG=target/dev-sshd/patchbay.toml cargo run -p patchbay
+```
