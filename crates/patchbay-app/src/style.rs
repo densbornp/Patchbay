@@ -110,6 +110,19 @@ pub fn sidebar(theme: &Theme) -> container::Style {
     }
 }
 
+/// A card for something not available right now: no fill, no shadow.
+pub fn card_inactive(theme: &Theme) -> container::Style {
+    container::Style {
+        background: None,
+        border: Border {
+            color: line(theme),
+            width: 1.0,
+            radius: RADIUS.into(),
+        },
+        ..Default::default()
+    }
+}
+
 pub fn card(theme: &Theme) -> container::Style {
     container::Style {
         background: Some(raised(theme).into()),

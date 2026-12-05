@@ -105,6 +105,17 @@ script = "echo 'pretending to run apt'"
 only_tags = ["debian"]
 
 [[command]]
+name = "Arch-only command"
+description = "Tagged arch, which no demo server has: listed under Other commands"
+script = "pacman -Syu"
+only_tags = ["arch"]
+
+[[command]]
+name = "Lots of output (try scrolling)"
+description = "300 lines over 15 s: the terminal follows unless you scroll up"
+script = "for i in \$(seq 1 300); do echo \"line \$i of 300\"; sleep 0.05; done"
+
+[[command]]
 name = "Long running (try Cancel)"
 script = "trap 'echo got SIGTERM, cleaning up; exit 143' TERM; for i in \$(seq 1 60); do echo tick \$i; sleep 1; done & wait"
 

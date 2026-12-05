@@ -29,6 +29,12 @@ pub enum Message {
 
     // Job controls
     ShowTab(Tab),
+    /// The output terminal was scrolled (by the user or because output arrived).
+    TerminalScrolled(iced::widget::scrollable::Viewport),
+    /// Jump to the newest output and keep following it.
+    FollowOutput,
+    /// Show/hide the commands that don't apply to the current servers.
+    ToggleOtherCommands,
     CancelJob,
     ConfirmCancel,
     RerunFailed,
@@ -75,6 +81,10 @@ pub enum Message {
     DevScene,
     #[cfg(feature = "screenshot")]
     DevShot(iced::window::Screenshot),
+    #[cfg(feature = "screenshot")]
+    DevPause,
+    #[cfg(feature = "screenshot")]
+    DevSnapEnd(&'static str),
 }
 
 #[derive(Debug, Clone)]

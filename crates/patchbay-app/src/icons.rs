@@ -30,6 +30,9 @@ pub enum Icon {
     Shield,
     Tag,
     Clock,
+    ChevronDown,
+    ChevronRight,
+    ArrowDown,
 }
 
 const fn path(icon: Icon) -> &'static str {
@@ -76,10 +79,13 @@ const fn path(icon: Icon) -> &'static str {
         Icon::Shield => r#"<path d="M12 3.5 5 6v5.5c0 4.2 3 7.6 7 9 4-1.4 7-4.8 7-9V6z"/>"#,
         Icon::Tag => r#"<path d="M3.5 12V4.5h7.5L20 13.5 13.5 20z"/><path d="M8 8.5h.01"/>"#,
         Icon::Clock => r#"<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>"#,
+        Icon::ChevronDown => r#"<path d="m6 9 6 6 6-6"/>"#,
+        Icon::ChevronRight => r#"<path d="m9 6 6 6-6 6"/>"#,
+        Icon::ArrowDown => r#"<path d="M12 5v14M6 13l6 6 6-6"/>"#,
     }
 }
 
-const ALL: [Icon; 22] = [
+const ALL: [Icon; 25] = [
     Icon::Logo,
     Icon::Plus,
     Icon::Close,
@@ -102,6 +108,9 @@ const ALL: [Icon; 22] = [
     Icon::Shield,
     Icon::Tag,
     Icon::Clock,
+    Icon::ChevronDown,
+    Icon::ChevronRight,
+    Icon::ArrowDown,
 ];
 
 static HANDLES: LazyLock<Vec<svg::Handle>> = LazyLock::new(|| {

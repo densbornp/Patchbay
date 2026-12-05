@@ -1,6 +1,6 @@
 //! Right panel: current job – header with progress, tabs, summary or terminal.
 
-use iced::widget::{Text, button, column, container, progress_bar, row, scrollable, text};
+use iced::widget::{Text, button, column, container, progress_bar, row, scrollable, stack, text};
 use iced::{Alignment, Color, Element, Font, Length, Theme};
 use patchbay_core::exec::RunStatus;
 use patchbay_core::ssh::OutputLine;
@@ -27,7 +27,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     let content: Element<'_, Message> = match &app.job {
         None => empty_state(),
-        Some(job) => column![header(job), tabs(job), body(job)]
+        Some(job) => column![header(job), tabs(job), body(job, app.output_paused)]
             .spacing(12)
             .into(),
     };
@@ -270,11 +270,11 @@ fn phase_color(phase: &RunPhase) -> fn(&Theme) -> Color {
     }
 }
 
-fn body(job: &JobView) -> Element<'_, Message> {
+fn body(job: &JobView, paused: bool) -> Element<'_, Message> {
     match job.tab {
         Tab::Summary => summary(job),
         Tab::Server(id) => match job.runs.get(&id) {
-            Some(run) => terminal(run),
+            Some(run) => terminal(run, paused),
             None => text("").into(),
         },
     }
@@ -382,7 +382,7 @@ fn status_detail(phase: &RunPhase) -> Option<String> {
     }
 }
 
-fn terminal(run: &ServerRun) -> Element<'_, Message> {
+fn terminal(run: &ServerRun, paused: bool) -> Element<'_, Message> {
     let mut lines = column![].spacing(1);
     if run.dropped > 0 {
         lines = lines.push(
@@ -419,22 +419,40 @@ fn terminal(run: &ServerRun) -> Element<'_, Message> {
             t.palette().danger
         }));
     }
-    col.push(
-        container(
-            scrollable(lines.padding([12, 14]).width(Length::Fill))
-                .anchor_bottom()
-                .direction(scrollable::Direction::Vertical(
-                    scrollable::Scrollbar::new()
-                        .width(6)
-                        .scroller_width(6)
-                        .margin(3),
-                ))
-                .style(style::terminal_scrollbar)
-                .height(Length::Fill)
-                .width(Length::Fill),
-        )
-        .height(Length::Fill)
-        .style(style::terminal),
+    let scroll = container(
+        scrollable(lines.padding([12, 14]).width(Length::Fill))
+            .id(crate::app::terminal_id())
+            .on_scroll(Message::TerminalScrolled)
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new()
+                    .width(6)
+                    .scroller_width(6)
+                    .margin(3),
+            ))
+            .style(style::terminal_scrollbar)
+            .height(Length::Fill)
+            .width(Length::Fill),
     )
-    .into()
+    .height(Length::Fill)
+    .style(style::terminal);
+
+    // While the user reads older output, offer a way back to the live end.
+    let terminal: Element<'_, Message> = if paused {
+        stack![
+            scroll,
+            container(ui::labeled_filled(
+                Icon::ArrowDown,
+                "Follow output",
+                style::primary,
+                Some(Message::FollowOutput),
+            ))
+            .align_right(Length::Fill)
+            .align_bottom(Length::Fill)
+            .padding([14, 22]),
+        ]
+        .into()
+    } else {
+        scroll.into()
+    };
+    col.push(terminal).into()
 }

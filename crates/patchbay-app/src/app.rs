@@ -47,6 +47,53 @@ pub struct App {
     pub dialog: Option<Dialog>,
     /// Host-key / password prompts raised by a running job, shown one after another.
     pub prompts: VecDeque<Dialog>,
+    /// The user scrolled the terminal away from the bottom: stop following new output.
+    pub output_paused: bool,
+    /// Last terminal viewport (offset from top, content height), to tell a user
+    /// scroll apart from content that grew.
+    pub terminal_viewport: Option<(f32, f32)>,
+    /// Collapse the "Other commands" section (commands for other tags).
+    pub hide_other_commands: bool,
+}
+
+/// Terminal scroll position: offset from the top, content and viewport height.
+#[derive(Debug, Clone, Copy)]
+pub struct TerminalView {
+    pub offset: f32,
+    pub content: f32,
+    pub height: f32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Follow {
+    Keep,
+    Pause,
+    Resume,
+}
+
+/// Decides how a terminal scroll changes "follow the output".
+/// `prev` is the last (offset, content height); `paused` the current state.
+pub fn follow_after_scroll(prev: Option<(f32, f32)>, now: TerminalView, paused: bool) -> Follow {
+    let max = (now.content - now.height).max(0.0);
+    if max - now.offset <= 4.0 {
+        // Back at the bottom (by the user, or still there while following).
+        return if paused { Follow::Resume } else { Follow::Keep };
+    }
+    // Only a changed offset with unchanged content is the user scrolling. Content that
+    // grew alone leaves the offset as it was (or at the end, while following).
+    let user_scrolled = prev.is_some_and(|(offset, content)| {
+        (offset - now.offset).abs() > 0.5 && (content - now.content).abs() < 0.5
+    });
+    if user_scrolled && !paused {
+        Follow::Pause
+    } else {
+        Follow::Keep
+    }
+}
+
+/// Id of the output terminal's scrollable.
+pub fn terminal_id() -> iced::widget::Id {
+    iced::widget::Id::new("terminal")
 }
 
 /// The job shown in the output pane: one command on one or more servers.
@@ -386,6 +433,7 @@ impl App {
                 } else {
                     self.notice = None;
                     self.job = Some(JobView::from_record(record));
+                    return self.follow_output();
                 }
             }
             Message::HistoryOpened(Err(e)) => self.error = Some(format!("History: {e}")),
@@ -505,6 +553,16 @@ impl App {
             }
             #[cfg(feature = "screenshot")]
             Message::DevShot(shot) => return crate::dev::save(&shot),
+            #[cfg(feature = "screenshot")]
+            Message::DevSnapEnd(id) => return iced::widget::operation::snap_to_end(id),
+            #[cfg(feature = "screenshot")]
+            Message::DevPause => {
+                self.output_paused = true;
+                return iced::widget::operation::scroll_to(
+                    terminal_id(),
+                    iced::widget::operation::AbsoluteOffset { x: 0.0, y: 0.0 },
+                );
+            }
             Message::CommandForm(msg) => return self.on_command_form(msg),
             Message::ServerFocused(id) => self.focused = Some(id),
             Message::ServerToggled(id, on) => {
@@ -534,7 +592,11 @@ impl App {
                 if let Some(job) = &mut self.job {
                     job.tab = tab;
                 }
+                return self.follow_output();
             }
+            Message::FollowOutput => return self.follow_output(),
+            Message::TerminalScrolled(viewport) => return self.on_terminal_scroll(viewport),
+            Message::ToggleOtherCommands => self.hide_other_commands = !self.hide_other_commands,
             Message::CancelJob => {
                 if self.is_busy() {
                     self.dialog = Some(Dialog::ConfirmCancel);
@@ -669,6 +731,35 @@ impl App {
         self.start_job(command, servers)
     }
 
+    /// Scrolls the terminal to the newest output and keeps it there. Snapping sets a
+    /// relative offset of 100 %, so the view stays at the bottom while output grows.
+    fn follow_output(&mut self) -> Task<Message> {
+        self.output_paused = false;
+        self.terminal_viewport = None;
+        iced::widget::operation::snap_to_end(terminal_id())
+    }
+
+    /// Pauses following when the user scrolls up, resumes when they scroll back down.
+    fn on_terminal_scroll(
+        &mut self,
+        viewport: iced::widget::scrollable::Viewport,
+    ) -> Task<Message> {
+        let now = TerminalView {
+            offset: viewport.absolute_offset().y,
+            content: viewport.content_bounds().height,
+            height: viewport.bounds().height,
+        };
+        let prev = self.terminal_viewport.replace((now.offset, now.content));
+        match follow_after_scroll(prev, now, self.output_paused) {
+            Follow::Resume => self.follow_output(),
+            Follow::Pause => {
+                self.output_paused = true;
+                Task::none()
+            }
+            Follow::Keep => Task::none(),
+        }
+    }
+
     fn start_job(&mut self, command: Uuid, servers: Vec<Uuid>) -> Task<Message> {
         let id = JobId::new_v4();
         let requests: Vec<RunRequest> = servers
@@ -681,6 +772,8 @@ impl App {
         self.error = None;
         self.prompts.clear();
         self.notice = None;
+        self.output_paused = false;
+        self.terminal_viewport = None;
         let cancel = CancellationToken::new();
         let cmd = self.command(command).cloned();
         self.job = Some(JobView {
@@ -765,6 +858,9 @@ impl App {
                     let excess = run.lines.len() - MAX_LINES;
                     run.lines.drain(..excess);
                     run.dropped += excess;
+                }
+                if job.tab == Tab::Server(server) && !self.output_paused {
+                    return iced::widget::operation::snap_to_end(terminal_id());
                 }
             }
             ExecEvent::Finished {
@@ -1238,4 +1334,52 @@ fn slug(s: &str) -> String {
         }
     }
     out.trim_matches('-').to_string()
+}
+
+#[cfg(test)]
+mod follow_tests {
+    use super::{Follow, TerminalView, follow_after_scroll};
+
+    fn view(offset: f32, content: f32) -> TerminalView {
+        TerminalView {
+            offset,
+            content,
+            height: 400.0,
+        }
+    }
+
+    #[test]
+    fn stays_following_at_the_bottom() {
+        let r = follow_after_scroll(Some((600.0, 1000.0)), view(618.0, 1018.0), false);
+        assert_eq!(r, Follow::Keep);
+    }
+
+    #[test]
+    fn growing_content_alone_does_not_pause() {
+        // Fresh terminal still at the top before the first snap: content grew, offset 0.
+        let r = follow_after_scroll(Some((0.0, 500.0)), view(0.0, 900.0), false);
+        assert_eq!(r, Follow::Keep);
+        assert_eq!(
+            follow_after_scroll(None, view(0.0, 900.0), false),
+            Follow::Keep
+        );
+    }
+
+    #[test]
+    fn scrolling_up_pauses() {
+        let r = follow_after_scroll(Some((600.0, 1000.0)), view(450.0, 1000.0), false);
+        assert_eq!(r, Follow::Pause);
+    }
+
+    #[test]
+    fn paused_view_stays_while_output_grows() {
+        let r = follow_after_scroll(Some((450.0, 1000.0)), view(450.0, 1200.0), true);
+        assert_eq!(r, Follow::Keep);
+    }
+
+    #[test]
+    fn scrolling_back_to_the_bottom_resumes() {
+        let r = follow_after_scroll(Some((700.0, 1200.0)), view(798.0, 1200.0), true);
+        assert_eq!(r, Follow::Resume);
+    }
 }

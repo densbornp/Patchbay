@@ -4,7 +4,7 @@
 //! PATCHBAY_SCREENSHOT=shot.png PATCHBAY_SCENE=run PATCHBAY_THEME="Tokyo Night" \
 //!   cargo run -p patchbay --features screenshot
 //! ```
-//! Scenes: `main` (default), `run`, `terminal`, `confirm`, `settings`, `server`, `command`, `history`.
+//! Scenes: `main` (default), `run`, `terminal`, `follow`, `paused`, `other`, `confirm`, `settings`, `server`, `command`, `history`.
 
 use std::time::Duration;
 
@@ -70,6 +70,41 @@ pub fn scene(app: &mut App) -> Task<Message> {
                 _ => Task::none(),
             };
             Task::batch([run, wait(3500)])
+        }
+        "follow" | "paused" => {
+            let server = app.config.servers.first().map(|s| s.id);
+            let lots = app
+                .config
+                .commands
+                .iter()
+                .find(|c| c.name.starts_with("Lots of output"))
+                .map(|c| c.id);
+            let run = match (lots, server) {
+                (Some(c), Some(s)) => app.dev_start_job(c, vec![s]),
+                _ => Task::none(),
+            };
+            if scene == "paused" {
+                // Like a user scrolling up after 2 s: pause, jump to the top.
+                let pause = Task::perform(tokio::time::sleep(Duration::from_secs(2)), |()| {
+                    Message::DevPause
+                });
+                Task::batch([run, pause, wait(5000)])
+            } else {
+                Task::batch([run, wait(5000)])
+            }
+        }
+        "other" => {
+            // db-01 is the only fedora server: the debian/arch commands become "other".
+            app.focused = app
+                .config
+                .servers
+                .iter()
+                .find(|s| s.name == "db-01")
+                .map(|s| s.id);
+            let down = Task::perform(tokio::time::sleep(Duration::from_millis(300)), |()| {
+                Message::DevSnapEnd("commands")
+            });
+            Task::batch([down, wait(1000)])
         }
         "confirm" => {
             let _ = app.update(Message::SelectAll(true));
