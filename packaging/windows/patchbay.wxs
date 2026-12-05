@@ -1,0 +1,44 @@
+<!--
+  Windows installer (WiX Toolset v5). Built by the release workflow:
+    wix build packaging/windows/patchbay.wxs -arch x64 -d Version=0.1.0
+      -d BinPath=target/release/patchbay.exe -o dist/Patchbay-0.1.0-x64.msi
+  Installs per machine into Program Files\Patchbay with a Start menu shortcut.
+  UpgradeCode must never change: it lets a newer MSI replace an older one.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Patchbay"
+           Manufacturer="Patchbay"
+           Version="$(var.Version)"
+           UpgradeCode="a71e0c8f-59cf-4022-b885-86047d318067"
+           Scope="perMachine">
+    <SummaryInformation Description="Patchbay installer" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Patchbay is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="PatchbayIcon" SourceFile="assets\icons\patchbay.ico" />
+    <Property Id="ARPPRODUCTICON" Value="PatchbayIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/densbornp/Patchbay" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Patchbay" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <ComponentGroup Id="ProductFiles" Directory="INSTALLFOLDER">
+      <Component>
+        <File Id="PatchbayExe" Source="$(var.BinPath)" Name="patchbay.exe" KeyPath="yes">
+          <Shortcut Id="StartMenuShortcut" Name="Patchbay" Directory="ProgramMenuFolder"
+                    Description="Run update commands on servers over SSH"
+                    WorkingDirectory="INSTALLFOLDER" Icon="PatchbayIcon" Advertise="yes" />
+        </File>
+      </Component>
+      <Component>
+        <File Source="LICENSE" Name="LICENSE.txt" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="Main" Title="Patchbay">
+      <ComponentGroupRef Id="ProductFiles" />
+    </Feature>
+  </Package>
+</Wix>

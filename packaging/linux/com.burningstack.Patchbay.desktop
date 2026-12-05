@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Patchbay
+GenericName=SSH Command Runner
+Comment=Run update commands on one or many servers over SSH
+Exec=patchbay
+Icon=com.burningstack.Patchbay
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=ssh;server;update;upgrade;apt;dnf;remote;admin;
+StartupWMClass=com.burningstack.Patchbay

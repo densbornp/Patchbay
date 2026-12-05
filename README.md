@@ -5,7 +5,20 @@ Native desktop app for Linux, Windows and macOS, written in Rust ([iced](https:/
 
 ## Status
 
-Single-server runs, parallel broadcasts, in-app editing, keyring and sudo passwords, connection reuse, history, export, ~/.ssh/config import and themes work (phase 5 + UI redesign). See [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md).
+Single-server runs, parallel broadcasts, in-app editing, keyring and sudo passwords, connection reuse, history, export, ~/.ssh/config import and themes and release packages for all three OSes (phase 6) are done. See [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md).
+
+## Install
+
+Download a package for your system from the
+[releases page](https://github.com/densbornp/Patchbay/releases):
+
+- **Linux**: `.deb` (Debian/Ubuntu), `.rpm` (Fedora/openSUSE), `.AppImage` (any distro), or `.tar.gz`
+- **Windows**: `.msi` installer or portable `.zip`
+- **macOS**: universal `.dmg` (Intel and Apple Silicon). The app is not notarized yet:
+  right-click → Open on first start.
+
+To build from source: `cargo build --release -p patchbay` (binary in `target/release/`).
+See [docs/RELEASING.md](docs/RELEASING.md) for packaging.
 
 ## Themes
 

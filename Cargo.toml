@@ -6,6 +6,9 @@ members = ["crates/patchbay-core", "crates/patchbay-app"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+authors = ["Philip Densborn"]
+repository = "https://github.com/densbornp/Patchbay"
+homepage = "https://github.com/densbornp/Patchbay"
 
 [workspace.dependencies]
 patchbay-core = { path = "crates/patchbay-core" }

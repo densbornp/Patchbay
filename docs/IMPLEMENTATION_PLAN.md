@@ -57,10 +57,18 @@ Patchbay/
 │           ├── icons.rs          # built-in SVG icons
 │           ├── dev.rs            # `screenshot` feature: render a scene to PNG
 │           └── views/            # servers | commands | output panes, dialogs, forms
-├── scripts/dev-sshd.sh           # local throwaway sshd + demo config for GUI testing
+├── assets/icons/                 # app icon: SVG source + generated PNG/ICO/ICNS
+├── packaging/                    # linux (.desktop, metainfo), macos (Info.plist), windows (.wxs)
+├── scripts/
+│   ├── dev-sshd.sh               # local throwaway sshd + demo config for GUI testing
+│   ├── make-icons.sh             # regenerate icons from the SVG
+│   ├── package-appimage.sh       # Linux AppImage
+│   └── package-macos.sh          # universal .app + .dmg
 ├── examples/patchbay.example.toml
 ├── docs/IMPLEMENTATION_PLAN.md
-└── .github/workflows/ci.yml      # fmt, clippy, test on Linux/Windows/macOS
+└── .github/workflows/
+    ├── ci.yml                    # fmt, clippy, test on Linux/Windows/macOS
+    └── release.yml               # packages + draft GitHub release on tag
 ```
 
 **Key design rule:** the GUI never touches SSH directly. It hands a list of
@@ -190,11 +198,20 @@ and leaves the door open for a `patchbay` CLI later.
 - Tests: theme resolution (system follows OS mode, built-in by name with accent, every
   offered option resolves).
 
-### Phase 6 – Packaging & release
-- GitHub Actions release workflow on tag:
-  Linux AppImage + `.deb`/`.rpm` (`cargo-deb`, `cargo-generate-rpm`),
-  Windows `.msi` (`cargo-wix`), macOS `.dmg` (universal binary, code signing optional).
-- App icon, `.desktop` file.
+### Phase 6 – Packaging & release ✅
+- App icon (`assets/icons/patchbay.svg` → PNG/ICO/ICNS via `scripts/make-icons.sh`),
+  used as window icon, embedded in the Windows `.exe` (`build.rs`, `winresource`) and
+  in the macOS bundle. Release builds on Windows have no console window.
+- Linux: `.desktop` file and AppStream metainfo (`com.burningstack.Patchbay`, also
+  the Wayland app id), `.deb` (`cargo-deb`), `.rpm` (`cargo-generate-rpm`), AppImage
+  (`scripts/package-appimage.sh`), plain `.tar.gz`. Built on Ubuntu 22.04 (glibc 2.35).
+- Windows: `.msi` (WiX v5, per-machine, Start menu shortcut, upgrades in place) and a
+  portable `.zip`.
+- macOS: universal (x86_64 + arm64) `Patchbay.app` in a `.dmg`, ad-hoc signed; optional
+  Developer ID signing via `MACOS_SIGN_IDENTITY`. Not notarized.
+- `.github/workflows/release.yml`: on `v*` tag (must match the Cargo version) builds all
+  packages and creates a draft GitHub release with `SHA256SUMS.txt`. See
+  `docs/RELEASING.md`.
 
 ## 5. Security considerations
 
