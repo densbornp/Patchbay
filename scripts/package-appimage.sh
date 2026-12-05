@@ -32,6 +32,8 @@ OUT="dist/Patchbay-$VERSION-$ARCH.AppImage"
 TOOL="${APPIMAGETOOL:-appimagetool}"
 if ! command -v "$TOOL" >/dev/null; then
   echo "AppDir ready at $APPDIR; appimagetool not found, skipping the AppImage" >&2
+  # In CI a missing AppImage is an error, locally it is fine to skip.
+  [[ -n "${CI:-}" ]] && exit 1
   exit 0
 fi
 ARCH="$ARCH" "$TOOL" --no-appstream "$APPDIR" "$OUT"

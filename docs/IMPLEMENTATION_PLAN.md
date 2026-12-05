@@ -62,12 +62,13 @@ Patchbay/
 ├── scripts/
 │   ├── dev-sshd.sh               # local throwaway sshd + demo config for GUI testing
 │   ├── make-icons.sh             # regenerate icons from the SVG
+│   ├── package-linux.sh          # .deb, .rpm, AppImage, .tar.gz (CI + release)
 │   ├── package-appimage.sh       # Linux AppImage
 │   └── package-macos.sh          # universal .app + .dmg
 ├── examples/patchbay.example.toml
 ├── docs/IMPLEMENTATION_PLAN.md
 └── .github/workflows/
-    ├── ci.yml                    # fmt, clippy, test on Linux/Windows/macOS
+    ├── ci.yml                    # fmt, clippy, test on Linux/Windows/macOS + Linux packages
     └── release.yml               # packages + draft GitHub release on tag
 ```
 

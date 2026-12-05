@@ -16,11 +16,15 @@
 "Run workflow" on the Release workflow builds the same packages as workflow artifacts,
 without creating a release – useful to test packaging changes.
 
+The **CI** workflow also builds the Linux packages (`.deb`, `.rpm`, `.AppImage`,
+`.tar.gz`) on every push to `main` and every pull request, checks their contents and
+keeps them as the `linux-packages` artifact for 7 days.
+
 ## What gets built
 
 | OS | Files | How |
 |---|---|---|
-| Linux x86_64 | `.deb`, `.rpm`, `.AppImage`, `.tar.gz` | `cargo deb`, `cargo generate-rpm` (metadata in `crates/patchbay-app/Cargo.toml`), `scripts/package-appimage.sh` |
+| Linux x86_64 | `.deb`, `.rpm`, `.AppImage`, `.tar.gz` | `scripts/package-linux.sh`: `cargo deb`, `cargo generate-rpm` (metadata in `crates/patchbay-app/Cargo.toml`), `scripts/package-appimage.sh` |
 | Windows x64 | `.msi`, portable `.zip` | WiX Toolset v5, `packaging/windows/patchbay.wxs` |
 | macOS (Intel + Apple Silicon) | universal `.dmg` | `scripts/package-macos.sh` (`lipo`, `Info.plist` from `packaging/macos/`, `hdiutil`) |
 
@@ -48,8 +52,5 @@ Nothing is signed with a paid certificate yet:
 
 ```bash
 cargo install --locked cargo-deb cargo-generate-rpm
-cargo build --release -p patchbay
-cargo deb -p patchbay --no-build -o dist/
-cargo generate-rpm -p crates/patchbay-app -o dist/
-scripts/package-appimage.sh          # needs appimagetool in PATH
+scripts/package-linux.sh       # all packages into dist/; the AppImage needs appimagetool in PATH
 ```
