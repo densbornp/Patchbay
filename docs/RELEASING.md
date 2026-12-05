@@ -16,10 +16,6 @@
 "Run workflow" on the Release workflow builds the same packages as workflow artifacts,
 without creating a release – useful to test packaging changes.
 
-The **CI** workflow also builds the Linux packages (`.deb`, `.rpm`, `.AppImage`,
-`.tar.gz`) on every push to `main` and every pull request, checks their contents and
-keeps them as the `linux-packages` artifact for 7 days.
-
 ## What gets built
 
 | OS | Files | How |

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds all Linux packages into dist/: .deb, .rpm, .AppImage and a plain .tar.gz.
-# Used by the CI and Release workflows; works locally too:
+# Used by the Release workflow; works locally too:
 #   cargo install --locked cargo-deb cargo-generate-rpm
 #   scripts/package-linux.sh            # AppImage needs appimagetool (or $APPIMAGETOOL)
 set -euo pipefail
