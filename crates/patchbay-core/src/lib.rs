@@ -4,7 +4,7 @@
 //! * [`ssh`]     – connecting, authenticating and host-key verification
 //! * [`exec`]    – running a command on one or many servers, streaming output as events
 //!
-//! The GUI crate only talks to this crate through [`exec::Executor`] and the
+//! The GUI crate only talks to this crate through [`exec::run_job`] and the
 //! [`exec::ExecEvent`] stream, so the core can be tested (and later reused by a CLI)
 //! without any UI.
 

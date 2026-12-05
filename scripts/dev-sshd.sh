@@ -29,20 +29,41 @@ UsePAM no
 PasswordAuthentication no
 CFG
 
-cat > "$DIR/patchbay.toml" <<CFG
+{
+  # Several "servers" that all point at the same local sshd, to try broadcasts.
+  for name in web-01 web-02 web-03 db-01; do
+    tag=debian; [[ $name == db-01 ]] && tag=fedora
+    cat <<CFG
 [[server]]
-name = "localhost (key)"
+name = "$name"
 host = "127.0.0.1"
 port = $PORT
 user = "$USER"
+tags = ["$tag"]
 auth = { type = "key_file", path = "$DIR/client_key" }
 
+CFG
+  done
+  cat <<CFG
 [[server]]
-name = "localhost (encrypted key, passphrase: patchbay)"
+name = "encrypted key (passphrase: patchbay)"
 host = "127.0.0.1"
 port = $PORT
 user = "$USER"
+tags = ["debian"]
 auth = { type = "key_file", path = "$DIR/client_key_enc" }
+
+[[server]]
+name = "offline"
+host = "127.0.0.1"
+port = 1
+user = "$USER"
+tags = ["debian"]
+
+[settings]
+max_parallel = 3
+connect_timeout_secs = 5
+command_timeout_secs = 600
 
 [[command]]
 name = "Uptime"
@@ -55,9 +76,20 @@ script = "for i in \$(seq 1 20); do echo \"Upgrading package \$i/20\"; sleep 0.3
 confirm = true
 
 [[command]]
+name = "Debian-only command"
+description = "Only offered for servers tagged debian"
+script = "echo 'pretending to run apt'"
+only_tags = ["debian"]
+
+[[command]]
+name = "Long running (try Cancel)"
+script = "trap 'echo got SIGTERM, cleaning up; exit 143' TERM; for i in \$(seq 1 60); do echo tick \$i; sleep 1; done & wait"
+
+[[command]]
 name = "Failing command"
 script = "echo 'about to fail'; exit 42"
 CFG
+} > "$DIR/patchbay.toml"
 
 if [[ -f "$DIR/sshd.pid" ]] && kill -0 "$(cat "$DIR/sshd.pid")" 2>/dev/null; then
   echo "dev sshd already running on 127.0.0.1:$PORT"

@@ -5,7 +5,7 @@ Native desktop app for Linux, Windows and macOS, written in Rust ([iced](https:/
 
 ## Status
 
-Single-server mode works (phase 2). See [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md).
+Single-server runs and parallel broadcasts with cancel work (phase 3). See [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md).
 
 ## Development
 

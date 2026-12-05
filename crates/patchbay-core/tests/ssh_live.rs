@@ -12,9 +12,10 @@ use std::time::Duration;
 
 use patchbay_core::SecretKind;
 use patchbay_core::config::{AuthMethod, CommandTemplate, Server, Settings};
-use patchbay_core::exec::{ExecEvent, RunRequest, RunStatus, run_on_server};
+use patchbay_core::exec::{ExecEvent, RunRequest, RunStatus, run_job, run_on_server};
 use patchbay_core::ssh::{KnownHosts, OutputLine};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 const SSHD_CANDIDATES: &[&str] = &["/usr/sbin/sshd", "/usr/bin/sshd", "/sbin/sshd"];
 
@@ -116,15 +117,9 @@ async fn run(
     secret: Option<&str>,
 ) -> (RunStatus, Vec<OutputLine>) {
     let (tx, mut rx) = mpsc::channel(1024);
-    let req = RunRequest {
-        job: uuid::Uuid::new_v4(),
-        server: srv,
-        command: command(script),
-        settings: Settings::default(),
-        known_hosts: known_hosts(sshd),
-        secret: secret.map(Into::into),
-    };
-    tokio::spawn(run_on_server(req, tx));
+    let mut req = request(sshd, srv, command(script));
+    req.secret = secret.map(Into::into);
+    tokio::spawn(run_on_server(req, tx, CancellationToken::new()));
     let mut lines = vec![];
     while let Some(ev) = rx.recv().await {
         match ev {
@@ -134,6 +129,27 @@ async fn run(
         }
     }
     panic!("no Finished event");
+}
+
+fn request(sshd: &TestSshd, server: Server, command: CommandTemplate) -> RunRequest {
+    RunRequest {
+        job: uuid::Uuid::new_v4(),
+        server,
+        command,
+        settings: Settings::default(),
+        known_hosts: known_hosts(sshd),
+        secret: None,
+    }
+}
+
+/// A server whose host key is already trusted.
+fn trusted_server(sshd: &TestSshd) -> Server {
+    let srv = server(sshd, "client_key");
+    let host_key = std::fs::read_to_string(sshd.dir.join("host_key.pub")).unwrap();
+    known_hosts(sshd)
+        .trust(&srv.host, srv.port, host_key.trim())
+        .unwrap();
+    srv
 }
 
 fn known_hosts(sshd: &TestSshd) -> KnownHosts {
@@ -226,4 +242,141 @@ async fn connection_refused_is_reported() {
     srv.port = 1; // nothing listens there
     let (status, _) = run(&sshd, srv, "true", None).await;
     assert!(matches!(status, RunStatus::Failed(_)), "{status:?}");
+}
+
+/// Collects all events of a job until `JobDone`.
+async fn collect(mut rx: mpsc::Receiver<ExecEvent>) -> Vec<ExecEvent> {
+    let mut events = vec![];
+    while let Some(ev) = rx.recv().await {
+        let done = matches!(ev, ExecEvent::JobDone { .. });
+        events.push(ev);
+        if done {
+            break;
+        }
+    }
+    events
+}
+
+fn statuses(events: &[ExecEvent]) -> Vec<RunStatus> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            ExecEvent::Finished { status, .. } => Some(status.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `n` server entries pointing at the same sshd (distinct ids, like distinct hosts).
+fn servers(sshd: &TestSshd, n: usize) -> Vec<Server> {
+    let base = trusted_server(sshd);
+    (0..n)
+        .map(|i| Server {
+            id: uuid::Uuid::new_v4(),
+            name: format!("srv-{i}"),
+            ..base.clone()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn job_respects_max_parallel() {
+    let sshd = sshd_or_skip!();
+    let job = uuid::Uuid::new_v4();
+    let cmd = command("sleep 1; echo done");
+    let reqs = servers(&sshd, 4)
+        .into_iter()
+        .map(|s| RunRequest {
+            job,
+            ..request(&sshd, s, cmd.clone())
+        })
+        .collect();
+    let (tx, rx) = mpsc::channel(1024);
+    let started = std::time::Instant::now();
+    tokio::spawn(run_job(job, reqs, 2, tx, CancellationToken::new()));
+    let events = collect(rx).await;
+
+    assert_eq!(statuses(&events), vec![RunStatus::Success; 4]);
+    // Never more than 2 commands running at once.
+    let (mut running, mut peak) = (0i32, 0i32);
+    for e in &events {
+        match e {
+            ExecEvent::Started { .. } => running += 1,
+            ExecEvent::Finished { .. } => running -= 1,
+            _ => {}
+        }
+        peak = peak.max(running);
+    }
+    assert_eq!(peak, 2);
+    // 4 × 1 s in 2 slots: about 2 s, clearly less than sequential (4 s).
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_secs(2) && took < Duration::from_millis(3800),
+        "{took:?}"
+    );
+}
+
+#[tokio::test]
+async fn cancel_terminates_running_and_skips_queued() {
+    let sshd = sshd_or_skip!();
+    let job = uuid::Uuid::new_v4();
+    // The trap proves that SIGTERM really reaches the remote process.
+    let cmd = command("trap 'echo got-term; exit 143' TERM; echo started; sleep 30 & wait");
+    let reqs = servers(&sshd, 3)
+        .into_iter()
+        .map(|s| RunRequest {
+            job,
+            ..request(&sshd, s, cmd.clone())
+        })
+        .collect();
+    let (tx, rx) = mpsc::channel(1024);
+    let cancel = CancellationToken::new();
+    tokio::spawn(run_job(job, reqs, 1, tx, cancel.clone()));
+    let collector = tokio::spawn(collect(rx));
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let cancelled_at = std::time::Instant::now();
+    cancel.cancel();
+    let events = collector.await.unwrap();
+
+    assert!(
+        cancelled_at.elapsed() < Duration::from_secs(4),
+        "cancel took too long"
+    );
+    assert_eq!(statuses(&events), vec![RunStatus::Cancelled; 3]);
+    let got_term = events.iter().any(
+        |e| matches!(e, ExecEvent::Output { line: OutputLine::Stdout(l), .. } if l == "got-term"),
+    );
+    assert!(
+        got_term,
+        "remote process did not receive SIGTERM: {events:#?}"
+    );
+    // Only the first server ever started.
+    let started = events
+        .iter()
+        .filter(|e| matches!(e, ExecEvent::Started { .. }))
+        .count();
+    assert_eq!(started, 1);
+}
+
+#[tokio::test]
+async fn command_timeout_is_enforced() {
+    let sshd = sshd_or_skip!();
+    let srv = trusted_server(&sshd);
+    let mut cmd = command("sleep 30");
+    cmd.timeout_secs = Some(1);
+    let (tx, mut rx) = mpsc::channel(1024);
+    let started = std::time::Instant::now();
+    tokio::spawn(run_on_server(
+        request(&sshd, srv, cmd),
+        tx,
+        CancellationToken::new(),
+    ));
+    let status = loop {
+        if let Some(ExecEvent::Finished { status, .. }) = rx.recv().await {
+            break status;
+        }
+    };
+    assert_eq!(status, RunStatus::TimedOut);
+    assert!(started.elapsed() < Duration::from_secs(8));
 }

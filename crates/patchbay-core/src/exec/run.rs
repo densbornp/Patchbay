@@ -1,11 +1,13 @@
 use std::time::{Duration, Instant};
 
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
 use super::command::remote_command;
 use super::{ExecEvent, JobId, RunStatus};
 use crate::Error;
 use crate::config::{CommandTemplate, Server, Settings};
-use crate::ssh::{ConnectOptions, ExitStatus, KnownHosts, OutputLine, Session};
-use tokio::sync::mpsc;
+use crate::ssh::{ConnectOptions, ExitStatus, Interrupt, KnownHosts, OutputLine, Session};
 
 /// Everything needed to run one command on one server.
 #[derive(Debug, Clone)]
@@ -20,10 +22,14 @@ pub struct RunRequest {
 
 /// Connects, runs the command and reports every step as an [`ExecEvent`].
 /// Never returns an error: failures end up as [`ExecEvent::Finished`].
-pub async fn run_on_server(req: RunRequest, events: mpsc::Sender<ExecEvent>) {
+pub async fn run_on_server(
+    req: RunRequest,
+    events: mpsc::Sender<ExecEvent>,
+    cancel: CancellationToken,
+) {
     let (job, server_id) = (req.job, req.server.id);
     let started = Instant::now();
-    let status = run(req, &events).await;
+    let status = run(req, &events, &cancel).await;
     let _ = events
         .send(ExecEvent::Finished {
             job,
@@ -34,8 +40,15 @@ pub async fn run_on_server(req: RunRequest, events: mpsc::Sender<ExecEvent>) {
         .await;
 }
 
-async fn run(req: RunRequest, events: &mpsc::Sender<ExecEvent>) -> RunStatus {
+async fn run(
+    req: RunRequest,
+    events: &mpsc::Sender<ExecEvent>,
+    cancel: &CancellationToken,
+) -> RunStatus {
     let (job, server) = (req.job, req.server.id);
+    if cancel.is_cancelled() {
+        return RunStatus::Cancelled;
+    }
     let _ = events.send(ExecEvent::Connecting { job, server }).await;
 
     let opts = ConnectOptions {
@@ -43,9 +56,12 @@ async fn run(req: RunRequest, events: &mpsc::Sender<ExecEvent>) -> RunStatus {
         known_hosts: req.known_hosts,
         secret: req.secret,
     };
-    let session = match Session::connect(&req.server, opts).await {
-        Ok(s) => s,
-        Err(e) => return connect_error(e),
+    let session = tokio::select! {
+        r = Session::connect(&req.server, opts) => match r {
+            Ok(s) => s,
+            Err(e) => return connect_error(e),
+        },
+        _ = cancel.cancelled() => return RunStatus::Cancelled,
     };
     let _ = events.send(ExecEvent::Started { job, server }).await;
 
@@ -64,18 +80,20 @@ async fn run(req: RunRequest, events: &mpsc::Sender<ExecEvent>) -> RunStatus {
             .timeout_secs
             .unwrap_or(req.settings.command_timeout_secs),
     );
-    let result =
-        tokio::time::timeout(timeout, session.exec(&remote_command(&req.command), tx)).await;
+    let result = session
+        .exec(&remote_command(&req.command), tx, cancel, timeout)
+        .await;
     let _ = forward.await;
     let _ = session.disconnect().await;
 
     match result {
-        Err(_) => RunStatus::TimedOut,
-        Ok(Err(e)) => RunStatus::Failed(e.to_string()),
-        Ok(Ok(ExitStatus::Code(0))) => RunStatus::Success,
-        Ok(Ok(ExitStatus::Code(n))) => RunStatus::ExitCode(n),
-        Ok(Ok(ExitStatus::Signal(s))) => RunStatus::Failed(format!("killed by signal {s}")),
-        Ok(Ok(ExitStatus::Unknown)) => {
+        Err(e) => RunStatus::Failed(e.to_string()),
+        Ok((_, Some(Interrupt::Cancelled))) => RunStatus::Cancelled,
+        Ok((_, Some(Interrupt::TimedOut))) => RunStatus::TimedOut,
+        Ok((ExitStatus::Code(0), None)) => RunStatus::Success,
+        Ok((ExitStatus::Code(n), None)) => RunStatus::ExitCode(n),
+        Ok((ExitStatus::Signal(s), None)) => RunStatus::Failed(format!("killed by signal {s}")),
+        Ok((ExitStatus::Unknown, None)) => {
             RunStatus::Failed("connection closed without exit status".into())
         }
     }

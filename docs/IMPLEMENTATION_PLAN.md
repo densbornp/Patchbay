@@ -39,7 +39,7 @@ Patchbay/
 │   │   │   └── exec/
 │   │   │       ├── run.rs        # one command on one server -> ExecEvents
 │   │   │       ├── command.rs    # remote command line (sudo wrapping, quoting)
-│   │   │       ├── executor.rs   # fan-out with bounded parallelism, cancellation
+│   │   │       ├── job.rs        # fan-out with bounded parallelism, cancellation
 │   │   │       └── events.rs     # ExecEvent stream the GUI renders
 │   │   └── tests/                # config.rs, ssh_live.rs (real sshd)
 │   └── patchbay-app/             # binary `patchbay`: iced GUI
@@ -54,9 +54,8 @@ Patchbay/
 └── .github/workflows/ci.yml      # fmt, clippy, test on Linux/Windows/macOS
 ```
 
-**Key design rule:** the GUI never touches SSH directly. It hands a
-`(CommandTemplate, [Server])` to `Executor::run` and renders the resulting
-`ExecEvent` stream. This keeps the UI responsive, makes the core unit-testable,
+**Key design rule:** the GUI never touches SSH directly. It hands a list of
+`RunRequest`s to `exec::run_job` and renders the resulting `ExecEvent` stream. This keeps the UI responsive, makes the core unit-testable,
 and leaves the door open for a `patchbay` CLI later.
 
 ## 3. UI concept
@@ -105,13 +104,25 @@ and leaves the door open for a `patchbay` CLI later.
   stdout/stderr/exit code. `scripts/dev-sshd.sh` does the same for manual GUI testing.
 - Not covered by automated tests yet: ssh-agent auth, password auth, Windows agent.
 
-### Phase 3 – Executor & broadcast
-- `Executor::run`: one tokio task per server, `Semaphore(max_parallel)`,
-  per-command timeout, `CancellationToken` per job.
-- Bridge `mpsc::Receiver<ExecEvent>` into iced via `Subscription::run`.
-- Output pane with per-server tabs, status icons, summary (exit code / duration).
-- Confirmation dialog for `confirm = true` and for any broadcast.
-- **Done when:** "Upgrade" runs on 5 selected servers in parallel, each with own output, and can be cancelled.
+### Phase 3 – Parallel jobs & broadcast ✅
+- `exec::run_job`: one tokio task per server, `Semaphore(max_parallel)`, one
+  `CancellationToken` per job. Every server ends with exactly one `Finished` event
+  (also if its task panics), the job with `JobDone`.
+- Cancel / timeout: the remote process gets `SIGTERM` through the SSH channel and
+  5 s to exit (its last output is still shown), then the channel is closed.
+  Servers still waiting for a slot are skipped immediately.
+- Targets: ticked servers, or the focused server if none is ticked. Commands are
+  offered if they apply to at least one target; servers they don't apply to (tags)
+  are listed as skipped in the confirmation.
+- Every broadcast (and every `confirm = true` command) needs confirmation;
+  cancelling asks too, with a warning about interrupted package managers.
+- Output pane: summary tab (status + duration per server) and one tab per server
+  with a status icon; header with progress; "Re-run on N unsuccessful" button.
+- Host-key and password prompts raised during a broadcast are queued and shown one
+  after another while the other servers keep running; answering one re-runs only
+  that server within the same job.
+- Tests: max_parallel is respected (peak concurrency and wall time), cancel delivers
+  SIGTERM to the remote process and skips queued servers, command timeout.
 
 ### Phase 4 – Management UI & secrets
 - Add / edit / delete servers and commands in the GUI (forms + validation), saved via `ConfigStore`.

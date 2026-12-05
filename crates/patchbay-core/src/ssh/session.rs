@@ -3,8 +3,9 @@ use std::time::Duration;
 
 use russh::client::{self, Handle};
 use russh::keys::PublicKeyOrCertificate;
-use russh::{ChannelMsg, Disconnect};
+use russh::{ChannelMsg, Disconnect, Sig};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use super::auth;
 use super::known_hosts::{HostKeyStatus, KnownHosts};
@@ -26,6 +27,16 @@ pub enum ExitStatus {
     /// Channel closed without reporting a status.
     Unknown,
 }
+
+/// Why a command was stopped before it finished on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interrupt {
+    Cancelled,
+    TimedOut,
+}
+
+/// After `SIGTERM`, how long the remote command gets to exit before the channel is closed.
+const TERM_GRACE: Duration = Duration::from_secs(5);
 
 /// One authenticated SSH connection to a server. Several commands can be run on
 /// it one after another without reconnecting.
@@ -115,7 +126,17 @@ impl Session {
     /// Runs `command` in a new channel and sends every output line to `out`
     /// as it arrives. Stdin is closed immediately, so commands that wait for
     /// input fail fast instead of hanging.
-    pub async fn exec(&self, command: &str, out: mpsc::Sender<OutputLine>) -> Result<ExitStatus> {
+    ///
+    /// When `cancel` fires or `timeout` elapses, the remote process gets `SIGTERM`
+    /// and [`TERM_GRACE`] to exit (its last output is still collected), then the
+    /// channel is closed.
+    pub async fn exec(
+        &self,
+        command: &str,
+        out: mpsc::Sender<OutputLine>,
+        cancel: &CancellationToken,
+        timeout: Duration,
+    ) -> Result<(ExitStatus, Option<Interrupt>)> {
         let mut channel = self.handle.channel_open_session().await?;
         channel.exec(true, command).await?;
         channel.eof().await?;
@@ -123,8 +144,32 @@ impl Session {
         let mut stdout = LineBuffer::default();
         let mut stderr = LineBuffer::default();
         let mut status = ExitStatus::Unknown;
+        let mut interrupt = None;
+        let deadline = tokio::time::sleep(timeout);
+        tokio::pin!(deadline);
+        let mut grace = None::<std::pin::Pin<Box<tokio::time::Sleep>>>;
 
-        while let Some(msg) = channel.wait().await {
+        loop {
+            let msg = tokio::select! {
+                msg = channel.wait() => msg,
+                _ = cancel.cancelled(), if interrupt.is_none() => {
+                    interrupt = Some(Interrupt::Cancelled);
+                    let _ = channel.signal(Sig::TERM).await;
+                    grace = Some(Box::pin(tokio::time::sleep(TERM_GRACE)));
+                    continue;
+                }
+                _ = &mut deadline, if interrupt.is_none() => {
+                    interrupt = Some(Interrupt::TimedOut);
+                    let _ = channel.signal(Sig::TERM).await;
+                    grace = Some(Box::pin(tokio::time::sleep(TERM_GRACE)));
+                    continue;
+                }
+                _ = async { grace.as_mut().unwrap().await }, if grace.is_some() => {
+                    let _ = channel.close().await;
+                    break;
+                }
+            };
+            let Some(msg) = msg else { break };
             match msg {
                 ChannelMsg::Data { data } => {
                     for line in stdout.push(&data) {
@@ -151,7 +196,7 @@ impl Session {
         if let Some(line) = stderr.finish() {
             let _ = out.send(OutputLine::Stderr(line)).await;
         }
-        Ok(status)
+        Ok((status, interrupt))
     }
 
     pub async fn disconnect(self) -> Result<()> {

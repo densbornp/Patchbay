@@ -5,4 +5,4 @@ pub mod known_hosts;
 pub mod session;
 
 pub use known_hosts::KnownHosts;
-pub use session::{ConnectOptions, ExitStatus, OutputLine, Session};
+pub use session::{ConnectOptions, ExitStatus, Interrupt, OutputLine, Session};

@@ -1,4 +1,6 @@
-use iced::widget::{button, center, column, container, opaque, row, stack, text, text_input};
+use iced::widget::{
+    button, center, column, container, opaque, row, scrollable, stack, text, text_input,
+};
 use iced::{Color, Element, Font, Length};
 use patchbay_core::SecretKind;
 
@@ -24,35 +26,101 @@ pub fn modal<'a>(
 }
 
 pub fn view<'a>(app: &'a App, dialog: &'a Dialog) -> Element<'a, Message> {
-    let name = |id| app.server(id).map_or("?", |s| s.name.as_str());
-    let cancel = button("Cancel")
-        .style(button::secondary)
-        .on_press(Message::CloseDialog);
+    let cancel = || {
+        button("Cancel")
+            .style(button::secondary)
+            .on_press(Message::CloseDialog)
+    };
 
     let body: Element<'a, Message> = match dialog {
-        Dialog::Confirm { server, command } => {
+        Dialog::Confirm {
+            command,
+            servers,
+            skipped,
+        } => {
             let cmd = app.command(*command);
-            column![
-                text("Run this command?").size(20),
-                text(format!(
-                    "{} on {}",
+            let title = match servers.len() {
+                1 => format!(
+                    "Run \"{}\" on {}?",
                     cmd.map_or("?", |c| c.name.as_str()),
-                    name(*server)
-                )),
+                    app.server_name(servers[0])
+                ),
+                n => format!(
+                    "Run \"{}\" on {n} servers?",
+                    cmd.map_or("?", |c| c.name.as_str())
+                ),
+            };
+            let mut col = column![
+                text(title).size(20),
                 text(cmd.map_or("", |c| c.script.as_str()))
                     .font(Font::MONOSPACE)
                     .size(13),
+            ]
+            .spacing(12);
+            if servers.len() > 1 {
+                let names = servers
+                    .iter()
+                    .map(|&s| format!("• {}", app.server_name(s)))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                col = col.push(
+                    scrollable(text(names))
+                        .height(Length::Shrink)
+                        .height(Length::Fixed((servers.len() as f32 * 22.0).min(220.0))),
+                );
+                col = col.push(
+                    text(format!(
+                        "Runs on up to {} servers at the same time.",
+                        app.config.settings.max_parallel
+                    ))
+                    .size(12),
+                );
+            }
+            if !skipped.is_empty() {
+                let names = skipped
+                    .iter()
+                    .map(|&s| app.server_name(s))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                col = col.push(
+                    text(format!("Skipped (command does not apply): {names}"))
+                        .size(12)
+                        .style(text::warning),
+                );
+            }
+            let style = if cmd.is_some_and(|c| c.confirm) {
+                button::danger
+            } else {
+                button::primary
+            };
+            col.push(
                 row![
-                    cancel,
-                    button("Run")
-                        .style(button::danger)
-                        .on_press(Message::ConfirmRun)
+                    cancel(),
+                    button("Run").style(style).on_press(Message::ConfirmRun)
                 ]
                 .spacing(8),
-            ]
-            .spacing(12)
+            )
             .into()
         }
+        Dialog::ConfirmCancel => column![
+            text("Cancel the running command?").size(20),
+            text(
+                "Running commands get SIGTERM and 5 seconds to stop. Interrupting a package \
+                 manager mid-upgrade can leave it half-finished (e.g. `dpkg --configure -a` \
+                 needed afterwards). Servers that have not started yet are skipped."
+            ),
+            row![
+                button("Keep running")
+                    .style(button::secondary)
+                    .on_press(Message::CloseDialog),
+                button("Cancel command")
+                    .style(button::danger)
+                    .on_press(Message::ConfirmCancel)
+            ]
+            .spacing(8),
+        ]
+        .spacing(12)
+        .into(),
         Dialog::HostKey {
             server,
             fingerprint,
@@ -65,13 +133,13 @@ pub fn view<'a>(app: &'a App, dialog: &'a Dialog) -> Element<'a, Message> {
                 text("Unknown host key").size(20),
                 text(format!(
                     "Patchbay has never connected to {} ({host}) before. Compare this \
-                     fingerprint with the one on the server (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`) \
-                     before trusting it.",
-                    name(*server)
+                     fingerprint with the one on the server \
+                     (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`) before trusting it.",
+                    app.server_name(*server)
                 )),
                 text(fingerprint.as_str()).font(Font::MONOSPACE),
                 row![
-                    cancel,
+                    cancel(),
                     button("Trust and connect").on_press(Message::AcceptHostKey)
                 ]
                 .spacing(8),
@@ -84,14 +152,14 @@ pub fn view<'a>(app: &'a App, dialog: &'a Dialog) -> Element<'a, Message> {
             kind,
             input,
             retry,
-            ..
         } => {
             let what = match kind {
                 SecretKind::Password => "Password",
                 SecretKind::KeyPassphrase => "Key passphrase",
             };
             let mut col =
-                column![text(format!("{what} for {}", name(*server))).size(20)].spacing(12);
+                column![text(format!("{what} for {}", app.server_name(*server))).size(20)]
+                    .spacing(12);
             if *retry {
                 col = col.push(text("The last one was rejected.").style(text::danger));
             }
@@ -102,13 +170,13 @@ pub fn view<'a>(app: &'a App, dialog: &'a Dialog) -> Element<'a, Message> {
                     .on_submit(Message::SubmitSecret),
             )
             .push(text("Kept in memory until Patchbay is closed.").size(12))
-            .push(row![cancel, button("Connect").on_press(Message::SubmitSecret)].spacing(8))
+            .push(row![cancel(), button("Connect").on_press(Message::SubmitSecret)].spacing(8))
             .into()
         }
     };
     container(body)
         .padding(20)
-        .max_width(520)
+        .max_width(560)
         .width(Length::Shrink)
         .style(container::rounded_box)
         .into()

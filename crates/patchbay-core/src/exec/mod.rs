@@ -2,10 +2,10 @@
 
 mod command;
 mod events;
-mod executor;
+mod job;
 mod run;
 
 pub use command::{remote_command, shell_quote};
 pub use events::{ExecEvent, JobId, RunStatus};
-pub use executor::Executor;
+pub use job::run_job;
 pub use run::{RunRequest, run_on_server};
