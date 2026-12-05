@@ -10,10 +10,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use patchbay_core::SecretKind;
+use std::sync::Arc;
+
 use patchbay_core::config::{AuthMethod, CommandTemplate, Server, Settings};
 use patchbay_core::exec::{ExecEvent, RunRequest, RunStatus, run_job, run_on_server};
 use patchbay_core::ssh::{KnownHosts, OutputLine};
+use patchbay_core::{SecretKind, SecretStore};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -61,6 +63,32 @@ fn start_sshd() -> Option<TestSshd> {
     authorized += &std::fs::read_to_string(dir.join("client_key_enc.pub")).unwrap();
     std::fs::write(dir.join("authorized_keys"), authorized).unwrap();
 
+    // Fake `sudo` first in PATH: accepts password "sudopw" via -S, or none at all
+    // if the file `nopasswd` exists. Mimics real sudo closely enough for the protocol.
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(
+        bin.join("sudo"),
+        r#"#!/bin/sh
+nopw=0; readpw=0
+while [ $# -gt 0 ]; do
+  case "$1" in -n) nopw=1;; -S) readpw=1;; -k) ;; -p) shift;; *) break;; esac
+  shift
+done
+[ -f "$FAKE_SUDO_DIR/nopasswd" ] && exec "$@"
+if [ $nopw = 1 ]; then echo "sudo: a password is required" >&2; exit 1; fi
+if [ $readpw = 1 ]; then
+  IFS= read -r pw
+  [ "$pw" = sudopw ] || { echo "sudo: incorrect password" >&2; exit 1; }
+  exec "$@"
+fi
+exit 1
+"#,
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(bin.join("sudo"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -69,7 +97,8 @@ fn start_sshd() -> Option<TestSshd> {
     let config = format!(
         "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/host_key\nPidFile {d}/sshd.pid\n\
          AuthorizedKeysFile {d}/authorized_keys\nStrictModes no\nUsePAM no\n\
-         PasswordAuthentication no\nKbdInteractiveAuthentication no\n",
+         PasswordAuthentication no\nKbdInteractiveAuthentication no\n\
+         SetEnv PATH={d}/bin:/usr/local/bin:/usr/bin:/bin FAKE_SUDO_DIR={d}\n",
         d = dir.display()
     );
     std::fs::write(dir.join("sshd_config"), config).unwrap();
@@ -117,8 +146,17 @@ async fn run(
     secret: Option<&str>,
 ) -> (RunStatus, Vec<OutputLine>) {
     let (tx, mut rx) = mpsc::channel(1024);
-    let mut req = request(sshd, srv, command(script));
-    req.secret = secret.map(Into::into);
+    let req = request(sshd, srv, command(script));
+    if let Some(secret) = secret {
+        req.secrets
+            .set(
+                req.server.id,
+                SecretKind::KeyPassphrase,
+                secret.into(),
+                false,
+            )
+            .unwrap();
+    }
     tokio::spawn(run_on_server(req, tx, CancellationToken::new()));
     let mut lines = vec![];
     while let Some(ev) = rx.recv().await {
@@ -138,7 +176,7 @@ fn request(sshd: &TestSshd, server: Server, command: CommandTemplate) -> RunRequ
         command,
         settings: Settings::default(),
         known_hosts: known_hosts(sshd),
-        secret: None,
+        secrets: Arc::new(SecretStore::memory_only()),
     }
 }
 
@@ -229,7 +267,7 @@ async fn encrypted_key_needs_passphrase() {
     assert_eq!(status, RunStatus::NeedsSecret(SecretKind::KeyPassphrase));
 
     let (status, _) = run(&sshd, srv.clone(), "true", Some("wrong")).await;
-    assert!(matches!(status, RunStatus::AuthFailed(_)), "{status:?}");
+    assert_eq!(status, RunStatus::SecretRejected(SecretKind::KeyPassphrase));
 
     let (status, _) = run(&sshd, srv, "echo ok", Some("s3cret")).await;
     assert_eq!(status, RunStatus::Success);
@@ -379,4 +417,64 @@ async fn command_timeout_is_enforced() {
     };
     assert_eq!(status, RunStatus::TimedOut);
     assert!(started.elapsed() < Duration::from_secs(8));
+}
+
+/// Runs a sudo command with the given store and returns (status, output).
+async fn run_sudo(
+    sshd: &TestSshd,
+    srv: &Server,
+    secrets: &Arc<SecretStore>,
+    script: &str,
+) -> (RunStatus, Vec<OutputLine>) {
+    let mut cmd = command(script);
+    cmd.sudo = true;
+    let mut req = request(sshd, srv.clone(), cmd);
+    req.secrets = secrets.clone();
+    let (tx, mut rx) = mpsc::channel(1024);
+    tokio::spawn(run_on_server(req, tx, CancellationToken::new()));
+    let mut lines = vec![];
+    loop {
+        match rx.recv().await.expect("Finished") {
+            ExecEvent::Output { line, .. } => lines.push(line),
+            ExecEvent::Finished { status, .. } => return (status, lines),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn sudo_password_flow() {
+    let sshd = sshd_or_skip!();
+    let srv = trusted_server(&sshd);
+    let secrets = Arc::new(SecretStore::memory_only());
+    let kind = SecretKind::SudoPassword;
+
+    let (status, _) = run_sudo(&sshd, &srv, &secrets, "echo hi").await;
+    assert_eq!(status, RunStatus::NeedsSecret(kind));
+
+    secrets.set(srv.id, kind, "wrong".into(), false).unwrap();
+    let (status, _) = run_sudo(&sshd, &srv, &secrets, "echo hi").await;
+    assert_eq!(status, RunStatus::SecretRejected(kind));
+    assert_eq!(
+        secrets.get(srv.id, kind),
+        None,
+        "rejected secret must be forgotten"
+    );
+
+    secrets.set(srv.id, kind, "sudopw".into(), false).unwrap();
+    // `cat` would print anything left on stdin: the password must not be there.
+    let (status, lines) = run_sudo(&sshd, &srv, &secrets, "cat; echo as-root").await;
+    assert_eq!(status, RunStatus::Success);
+    assert_eq!(lines, vec![OutputLine::Stdout("as-root".into())]);
+}
+
+#[tokio::test]
+async fn sudo_without_password_needs_no_secret() {
+    let sshd = sshd_or_skip!();
+    std::fs::write(sshd.dir.join("nopasswd"), "").unwrap();
+    let srv = trusted_server(&sshd);
+    let secrets = Arc::new(SecretStore::memory_only());
+    let (status, lines) = run_sudo(&sshd, &srv, &secrets, "echo 'it''s' ok").await;
+    assert_eq!(status, RunStatus::Success);
+    assert_eq!(lines, vec![OutputLine::Stdout("its ok".into())]);
 }

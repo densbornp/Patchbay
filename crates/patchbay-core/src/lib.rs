@@ -3,6 +3,7 @@
 //! * [`config`]  – servers, groups and predefined commands (TOML on disk)
 //! * [`ssh`]     – connecting, authenticating and host-key verification
 //! * [`exec`]    – running a command on one or many servers, streaming output as events
+//! * [`secrets`] – passwords/passphrases in memory and the OS keyring
 //!
 //! The GUI crate only talks to this crate through [`exec::run_job`] and the
 //! [`exec::ExecEvent`] stream, so the core can be tested (and later reused by a CLI)
@@ -11,6 +12,8 @@
 pub mod config;
 pub mod error;
 pub mod exec;
+pub mod secrets;
 pub mod ssh;
 
-pub use error::{Error, Result, SecretKind};
+pub use error::{Error, Result};
+pub use secrets::{SecretKind, SecretStore};

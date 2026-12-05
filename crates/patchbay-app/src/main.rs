@@ -1,4 +1,5 @@
 mod app;
+mod forms;
 mod message;
 mod views;
 

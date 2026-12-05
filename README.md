@@ -5,7 +5,7 @@ Native desktop app for Linux, Windows and macOS, written in Rust ([iced](https:/
 
 ## Status
 
-Single-server runs and parallel broadcasts with cancel work (phase 3). See [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md).
+Single-server runs, parallel broadcasts, in-app server/command editing, keyring and sudo passwords work (phase 4). See [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md).
 
 ## Development
 
@@ -18,7 +18,8 @@ Copy [`examples/patchbay.example.toml`](examples/patchbay.example.toml) to your 
 (`~/.config/patchbay/patchbay.toml` on Linux) to get some servers and commands into the UI,
 or point `PATCHBAY_CONFIG` at any config file.
 
-To try it without real servers, start a throwaway local sshd with a demo config:
+To try it without real servers, start a throwaway local sshd with a demo config
+(inside it, `sudo` is a fake script with password `sudopw`):
 
 ```bash
 scripts/dev-sshd.sh

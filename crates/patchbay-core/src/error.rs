@@ -1,12 +1,6 @@
 use thiserror::Error;
 
-/// Which secret a connection attempt is missing. The GUI asks the user for it
-/// (later: reads it from the OS keyring) and retries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SecretKind {
-    Password,
-    KeyPassphrase,
-}
+use crate::secrets::SecretKind;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -20,7 +14,7 @@ pub enum Error {
         host: String,
         reason: String,
     },
-    #[error("{kind:?} required")]
+    #[error("{} required", kind.label())]
     SecretRequired { kind: SecretKind },
     #[error("host key of {host} is not known yet ({fingerprint})")]
     HostKeyUnknown {

@@ -41,7 +41,7 @@ pub enum RunStatus {
     Success,
     ExitCode(u32),
     Failed(String),
-    /// Server rejected the credentials (a cached password is wrong, ...).
+    /// Server rejected the login (e.g. agent keys not authorized).
     AuthFailed(String),
     Cancelled,
     TimedOut,
@@ -56,4 +56,6 @@ pub enum RunStatus {
     },
     /// A password / passphrase is needed, then the run can be retried.
     NeedsSecret(SecretKind),
+    /// The stored secret was wrong (and has been forgotten); ask again and retry.
+    SecretRejected(SecretKind),
 }

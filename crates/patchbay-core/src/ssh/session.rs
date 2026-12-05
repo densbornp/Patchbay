@@ -124,8 +124,8 @@ impl Session {
     }
 
     /// Runs `command` in a new channel and sends every output line to `out`
-    /// as it arrives. Stdin is closed immediately, so commands that wait for
-    /// input fail fast instead of hanging.
+    /// as it arrives. `stdin` (e.g. a sudo password) is written first, then stdin
+    /// is closed, so commands that wait for more input fail fast instead of hanging.
     ///
     /// When `cancel` fires or `timeout` elapses, the remote process gets `SIGTERM`
     /// and [`TERM_GRACE`] to exit (its last output is still collected), then the
@@ -133,12 +133,16 @@ impl Session {
     pub async fn exec(
         &self,
         command: &str,
+        stdin: Option<&[u8]>,
         out: mpsc::Sender<OutputLine>,
         cancel: &CancellationToken,
         timeout: Duration,
     ) -> Result<(ExitStatus, Option<Interrupt>)> {
         let mut channel = self.handle.channel_open_session().await?;
         channel.exec(true, command).await?;
+        if let Some(data) = stdin {
+            channel.data_bytes(data.to_vec()).await?;
+        }
         channel.eof().await?;
 
         let mut stdout = LineBuffer::default();
@@ -197,6 +201,18 @@ impl Session {
             let _ = out.send(OutputLine::Stderr(line)).await;
         }
         Ok((status, interrupt))
+    }
+
+    /// Runs a short helper command (e.g. a sudo check), discarding its output.
+    pub async fn exec_quiet(&self, command: &str, stdin: Option<&[u8]>) -> Result<ExitStatus> {
+        let (tx, mut rx) = mpsc::channel(16);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let never = CancellationToken::new();
+        let (status, _) = self
+            .exec(command, stdin, tx, &never, Duration::from_secs(30))
+            .await?;
+        let _ = drain.await;
+        Ok(status)
     }
 
     pub async fn disconnect(self) -> Result<()> {

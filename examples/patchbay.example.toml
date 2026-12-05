@@ -3,6 +3,8 @@
 #   macOS:   ~/Library/Application Support/patchbay/patchbay.toml
 #   Windows: %APPDATA%\patchbay\config\patchbay.toml
 # Passwords and key passphrases are NEVER stored here – they go into the OS keyring.
+# Servers and commands can also be managed in the app. On first start Patchbay adds
+# an `id` to every entry and saves the file once (the original is kept as .bak).
 
 [settings]
 max_parallel = 8

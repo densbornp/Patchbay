@@ -112,7 +112,10 @@ fn icon(phase: &RunPhase) -> &'static str {
         RunPhase::Connecting | RunPhase::Running => "⟳",
         RunPhase::Done(RunStatus::Success, _) => "✔",
         RunPhase::Done(
-            RunStatus::HostKeyUnknown { .. } | RunStatus::NeedsSecret(_) | RunStatus::Cancelled,
+            RunStatus::HostKeyUnknown { .. }
+            | RunStatus::NeedsSecret(_)
+            | RunStatus::SecretRejected(_)
+            | RunStatus::Cancelled,
             _,
         ) => "⚠",
         RunPhase::Done(..) => "✖",
@@ -167,7 +170,10 @@ fn status_text(phase: &RunPhase) -> Text<'_> {
                 ))
                 .style(text::danger),
                 RunStatus::HostKeyUnknown { .. } => text("⚠ host key not trusted"),
-                RunStatus::NeedsSecret(_) => text("⚠ credentials needed"),
+                RunStatus::NeedsSecret(kind) => text(format!("⚠ {} needed", kind.label())),
+                RunStatus::SecretRejected(kind) => {
+                    text(format!("⚠ {} was rejected", kind.label())).style(text::danger)
+                }
             }
         }
     }

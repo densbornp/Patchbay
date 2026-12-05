@@ -6,6 +6,8 @@
 #   PATCHBAY_CONFIG=target/dev-sshd/patchbay.toml cargo run -p patchbay
 #
 # Stop it with:  kill "$(cat target/dev-sshd/sshd.pid)"
+# Note: inside this sshd, `sudo` is a FAKE script (password "sudopw") that runs
+# commands as you – for trying the sudo password flow only.
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")/.." && pwd)/target/dev-sshd"
@@ -18,6 +20,26 @@ mkdir -p "$DIR"
 [[ -f "$DIR/client_key_enc" ]] || ssh-keygen -q -t ed25519 -N "patchbay" -f "$DIR/client_key_enc"
 cat "$DIR/client_key.pub" "$DIR/client_key_enc.pub" > "$DIR/authorized_keys"
 
+# FAKE sudo, first in PATH inside the dev sshd only: password is "sudopw".
+# It just runs the command as you – nothing gets root rights.
+mkdir -p "$DIR/bin"
+cat > "$DIR/bin/sudo" <<'SUDO'
+#!/bin/sh
+nopw=0; readpw=0
+while [ $# -gt 0 ]; do
+  case "$1" in -n) nopw=1;; -S) readpw=1;; -k) ;; -p) shift;; *) break;; esac
+  shift
+done
+if [ $nopw = 1 ]; then echo "sudo: a password is required" >&2; exit 1; fi
+if [ $readpw = 1 ]; then
+  IFS= read -r pw
+  [ "$pw" = sudopw ] || { echo "sudo: incorrect password" >&2; exit 1; }
+  exec "$@"
+fi
+exit 1
+SUDO
+chmod +x "$DIR/bin/sudo"
+
 cat > "$DIR/sshd_config" <<CFG
 Port $PORT
 ListenAddress 127.0.0.1
@@ -27,6 +49,7 @@ AuthorizedKeysFile $DIR/authorized_keys
 StrictModes no
 UsePAM no
 PasswordAuthentication no
+SetEnv PATH=$DIR/bin:/usr/local/bin:/usr/bin:/bin
 CFG
 
 {
@@ -84,6 +107,12 @@ only_tags = ["debian"]
 [[command]]
 name = "Long running (try Cancel)"
 script = "trap 'echo got SIGTERM, cleaning up; exit 143' TERM; for i in \$(seq 1 60); do echo tick \$i; sleep 1; done & wait"
+
+[[command]]
+name = "sudo demo (fake sudo, password: sudopw)"
+description = "Asks for the sudo password once, can be stored in the keyring"
+script = "echo running with fake sudo; whoami"
+sudo = true
 
 [[command]]
 name = "Failing command"

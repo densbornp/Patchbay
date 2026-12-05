@@ -5,7 +5,7 @@ mod events;
 mod job;
 mod run;
 
-pub use command::{remote_command, shell_quote};
+pub use command::{Plan, plan, shell_quote};
 pub use events::{ExecEvent, JobId, RunStatus};
 pub use job::run_job;
-pub use run::{RunRequest, run_on_server};
+pub use run::{RunRequest, run_on_server, test_connection};

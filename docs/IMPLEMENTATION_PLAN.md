@@ -29,6 +29,7 @@ Patchbay/
 │   │   ├── src/
 │   │   │   ├── lib.rs
 │   │   │   ├── error.rs          # Error / Result types
+│   │   │   ├── secrets.rs        # passwords: memory + OS keyring
 │   │   │   ├── config/
 │   │   │   │   ├── model.rs      # Config, Settings, Server, AuthMethod, CommandTemplate
 │   │   │   │   └── store.rs      # load/save TOML (atomic write)
@@ -47,7 +48,8 @@ Patchbay/
 │           ├── main.rs
 │           ├── app.rs            # App state + update()
 │           ├── message.rs        # all UI messages
-│           └── views/            # servers | commands | output panes, dialogs
+│           ├── forms.rs          # server/command editor state + validation
+│           └── views/            # servers | commands | output panes, dialogs, forms
 ├── scripts/dev-sshd.sh           # local throwaway sshd + demo config for GUI testing
 ├── examples/patchbay.example.toml
 ├── docs/IMPLEMENTATION_PLAN.md
@@ -124,14 +126,28 @@ and leaves the door open for a `patchbay` CLI later.
 - Tests: max_parallel is respected (peak concurrency and wall time), cancel delivers
   SIGTERM to the remote process and skips queued servers, command timeout.
 
-### Phase 4 – Management UI & secrets
-- Add / edit / delete servers and commands in the GUI (forms + validation), saved via `ConfigStore`.
-- "Test connection" button.
-- Passwords / key passphrases / sudo passwords stored in the OS keyring (service `patchbay`, key = server id),
-  replacing the in-memory cache from phase 2.
-- `sudo` handling: prefer `sudo -n` (NOPASSWD); otherwise `sudo -S` and write the password
-  from the keyring to stdin, never into the command line.
-- Tag filter and "select by tag".
+### Phase 4 – Management UI & secrets ✅
+- Add / edit / delete servers and commands in dialogs with validation (required
+  fields, port range, unique names, timeout), saved via `ConfigStore`.
+- Every save keeps the previous file as `patchbay.toml.bak`. Servers/commands
+  without an `id` get one on first load and the file is saved once, so ids (and
+  keyring entries keyed by them) are stable. Comments in a hand-written file are
+  lost on that first save (the original stays in the `.bak`).
+- "Test connection" in the server dialog, with inline host-key trust.
+- `secrets::SecretStore`: memory + OS keyring (service `patchbay`, account
+  `<server id>/<password|key-passphrase|sudo-password>`), memory-only fallback if no
+  keyring is reachable. Keyring calls run off the UI thread. Prompts and the server
+  dialog have a "Remember in the system keyring" option. A rejected secret is deleted
+  from memory and keyring, and the user is asked again.
+- sudo: `sudo -n true` decides whether a password is needed (locale-independent).
+  If so, the stored sudo password is verified with `sudo -S -k -p '' true` and the
+  command runs as `sudo -S -p '' sh -c 'exec </dev/null; <script>'` with the password
+  on stdin – it never appears in argv, and the script can't read it from stdin.
+- Servers pane: tag chips select/deselect all servers with that tag.
+- Tests: fake `sudo` in the test sshd covers needs-password, wrong password
+  (forgotten), correct password, password not readable by the script, NOPASSWD;
+  form validation; stable ids + backup; ignored test for the real OS keyring
+  (`cargo test -p patchbay-core -- --ignored keyring`).
 
 ### Phase 5 – Polish
 - Keep sessions open in a connection pool (faster repeated commands), idle timeout.

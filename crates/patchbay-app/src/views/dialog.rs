@@ -1,5 +1,5 @@
 use iced::widget::{
-    button, center, column, container, opaque, row, scrollable, stack, text, text_input,
+    button, center, checkbox, column, container, opaque, row, scrollable, stack, text, text_input,
 };
 use iced::{Color, Element, Font, Length};
 use patchbay_core::SecretKind;
@@ -152,31 +152,47 @@ pub fn view<'a>(app: &'a App, dialog: &'a Dialog) -> Element<'a, Message> {
             kind,
             input,
             retry,
+            remember,
         } => {
-            let what = match kind {
-                SecretKind::Password => "Password",
-                SecretKind::KeyPassphrase => "Key passphrase",
-            };
+            let what = kind.label();
             let mut col =
                 column![text(format!("{what} for {}", app.server_name(*server))).size(20)]
                     .spacing(12);
             if *retry {
-                col = col.push(text("The last one was rejected.").style(text::danger));
+                let hint = match kind {
+                    SecretKind::SudoPassword => {
+                        "sudo rejected the password (or this user may not use sudo)."
+                    }
+                    _ => "The server rejected the last one.",
+                };
+                col = col.push(text(hint).style(text::danger));
             }
-            col.push(
+            col = col.push(
                 text_input(what, input)
                     .secure(true)
                     .on_input(Message::SecretChanged)
                     .on_submit(Message::SubmitSecret),
-            )
-            .push(text("Kept in memory until Patchbay is closed.").size(12))
-            .push(row![cancel(), button("Connect").on_press(Message::SubmitSecret)].spacing(8))
-            .into()
+            );
+            col = col.push(if app.secrets.keyring_available() {
+                Element::from(
+                    checkbox(*remember)
+                        .label("Remember in the system keyring")
+                        .on_toggle(Message::SecretRemember),
+                )
+            } else {
+                text("No system keyring found: kept in memory until Patchbay is closed.")
+                    .size(12)
+                    .into()
+            });
+            col.push(row![cancel(), button("Connect").on_press(Message::SubmitSecret)].spacing(8))
+                .into()
         }
+        Dialog::ServerForm(form) => super::forms::server(app, form),
+        Dialog::CommandForm(form) => super::forms::command(form),
     };
     container(body)
         .padding(20)
-        .max_width(560)
+        .max_width(640)
         .width(Length::Shrink)
         .style(container::rounded_box)
         .into()

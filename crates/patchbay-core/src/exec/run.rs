@@ -1,13 +1,14 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::command::remote_command;
+use super::command::{Plan, SUDO_NOPASSWD_CHECK, SUDO_PASSWORD_CHECK, plan};
 use super::{ExecEvent, JobId, RunStatus};
-use crate::Error;
-use crate::config::{CommandTemplate, Server, Settings};
+use crate::config::{AuthMethod, CommandTemplate, Server, Settings};
 use crate::ssh::{ConnectOptions, ExitStatus, Interrupt, KnownHosts, OutputLine, Session};
+use crate::{Error, SecretKind, SecretStore};
 
 /// Everything needed to run one command on one server.
 #[derive(Debug, Clone)]
@@ -17,7 +18,7 @@ pub struct RunRequest {
     pub command: CommandTemplate,
     pub settings: Settings,
     pub known_hosts: KnownHosts,
-    pub secret: Option<String>,
+    pub secrets: Arc<SecretStore>,
 }
 
 /// Connects, runs the command and reports every step as an [`ExecEvent`].
@@ -40,6 +41,78 @@ pub async fn run_on_server(
         .await;
 }
 
+/// The secret the server's login method may need.
+fn login_secret_kind(server: &Server) -> Option<SecretKind> {
+    match server.auth {
+        AuthMethod::Agent => None,
+        AuthMethod::KeyFile { .. } => Some(SecretKind::KeyPassphrase),
+        AuthMethod::Password => Some(SecretKind::Password),
+    }
+}
+
+/// Reads a secret without blocking the async runtime (keyring calls block).
+async fn get_secret(
+    secrets: &Arc<SecretStore>,
+    server: uuid::Uuid,
+    kind: SecretKind,
+) -> Option<String> {
+    let secrets = secrets.clone();
+    tokio::task::spawn_blocking(move || secrets.get(server, kind))
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn forget_secret(secrets: &Arc<SecretStore>, server: uuid::Uuid, kind: SecretKind) {
+    let secrets = secrets.clone();
+    let _ = tokio::task::spawn_blocking(move || secrets.forget(server, kind)).await;
+}
+
+/// Connects to a server and disconnects again; used by "Test connection".
+pub async fn test_connection(
+    server: Server,
+    settings: Settings,
+    known_hosts: KnownHosts,
+    secrets: Arc<SecretStore>,
+) -> RunStatus {
+    match connect(&server, &settings, known_hosts, &secrets).await {
+        Ok(session) => {
+            let _ = session.disconnect().await;
+            RunStatus::Success
+        }
+        Err(status) => status,
+    }
+}
+
+async fn connect(
+    server: &Server,
+    settings: &Settings,
+    known_hosts: KnownHosts,
+    secrets: &Arc<SecretStore>,
+) -> Result<Session, RunStatus> {
+    let kind = login_secret_kind(server);
+    let secret = match kind {
+        Some(kind) => get_secret(secrets, server.id, kind).await,
+        None => None,
+    };
+    let used_secret = secret.is_some();
+    let opts = ConnectOptions {
+        timeout: Duration::from_secs(settings.connect_timeout_secs),
+        known_hosts,
+        secret,
+    };
+    match Session::connect(server, opts).await {
+        Ok(s) => Ok(s),
+        // A stored password/passphrase was wrong: forget it so the user is asked again.
+        Err(Error::Auth { .. }) if used_secret => {
+            let kind = kind.expect("secret implies kind");
+            forget_secret(secrets, server.id, kind).await;
+            Err(RunStatus::SecretRejected(kind))
+        }
+        Err(e) => Err(connect_error(e)),
+    }
+}
+
 async fn run(
     req: RunRequest,
     events: &mpsc::Sender<ExecEvent>,
@@ -51,18 +124,70 @@ async fn run(
     }
     let _ = events.send(ExecEvent::Connecting { job, server }).await;
 
-    let opts = ConnectOptions {
-        timeout: Duration::from_secs(req.settings.connect_timeout_secs),
-        known_hosts: req.known_hosts,
-        secret: req.secret,
-    };
     let session = tokio::select! {
-        r = Session::connect(&req.server, opts) => match r {
+        r = connect(&req.server, &req.settings, req.known_hosts.clone(), &req.secrets) => match r {
             Ok(s) => s,
-            Err(e) => return connect_error(e),
+            Err(status) => return status,
         },
         _ = cancel.cancelled() => return RunStatus::Cancelled,
     };
+
+    // The sudo checks are short and can simply be abandoned on cancel; the command
+    // itself handles cancel by sending SIGTERM (see `Session::exec`).
+    let prepared = tokio::select! {
+        p = prepare(&session, &req) => p,
+        _ = cancel.cancelled() => Err(RunStatus::Cancelled),
+    };
+    let status = match prepared {
+        Ok((command, stdin)) => execute(&session, &req, &command, stdin, events, cancel).await,
+        Err(status) => status,
+    };
+    let _ = session.disconnect().await;
+    status
+}
+
+/// Decides the exact command line (and stdin) to run, checking sudo first if needed.
+async fn prepare(
+    session: &Session,
+    req: &RunRequest,
+) -> Result<(String, Option<Vec<u8>>), RunStatus> {
+    let server = req.server.id;
+    Ok(match plan(&req.command) {
+        Plan::Plain(cmd) => (cmd, None),
+        Plan::Sudo {
+            no_password,
+            with_password,
+        } => match session.exec_quiet(SUDO_NOPASSWD_CHECK, None).await {
+            Err(e) => return Err(RunStatus::Failed(e.to_string())),
+            Ok(ExitStatus::Code(0)) => (no_password, None),
+            Ok(_) => {
+                let kind = SecretKind::SudoPassword;
+                let Some(password) = get_secret(&req.secrets, server, kind).await else {
+                    return Err(RunStatus::NeedsSecret(kind));
+                };
+                let stdin = format!("{password}\n").into_bytes();
+                match session.exec_quiet(SUDO_PASSWORD_CHECK, Some(&stdin)).await {
+                    Err(e) => return Err(RunStatus::Failed(e.to_string())),
+                    Ok(ExitStatus::Code(0)) => (with_password, Some(stdin)),
+                    Ok(_) => {
+                        forget_secret(&req.secrets, server, kind).await;
+                        return Err(RunStatus::SecretRejected(kind));
+                    }
+                }
+            }
+        },
+    })
+}
+
+async fn execute(
+    session: &Session,
+    req: &RunRequest,
+    command: &str,
+    stdin: Option<Vec<u8>>,
+    events: &mpsc::Sender<ExecEvent>,
+    cancel: &CancellationToken,
+) -> RunStatus {
+    let (job, server) = (req.job, req.server.id);
     let _ = events.send(ExecEvent::Started { job, server }).await;
 
     let (tx, mut rx) = mpsc::channel::<OutputLine>(256);
@@ -81,10 +206,9 @@ async fn run(
             .unwrap_or(req.settings.command_timeout_secs),
     );
     let result = session
-        .exec(&remote_command(&req.command), tx, cancel, timeout)
+        .exec(command, stdin.as_deref(), tx, cancel, timeout)
         .await;
     let _ = forward.await;
-    let _ = session.disconnect().await;
 
     match result {
         Err(e) => RunStatus::Failed(e.to_string()),

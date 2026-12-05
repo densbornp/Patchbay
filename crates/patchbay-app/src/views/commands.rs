@@ -1,5 +1,5 @@
-use iced::widget::{button, column, scrollable, text};
-use iced::{Element, Length};
+use iced::widget::{button, column, row, scrollable, text};
+use iced::{Alignment, Element, Length};
 
 use crate::app::App;
 use crate::message::Message;
@@ -12,7 +12,15 @@ pub fn view(app: &App) -> Element<'_, Message> {
         [one] => format!("on {}", one.name),
         many => format!("on {} selected servers", many.len()),
     };
-    let mut list = column![text("Commands").size(20), text(target).size(13)].spacing(6);
+    let mut list = column![
+        row![
+            text("Commands").size(20).width(Length::Fill),
+            button("+ Add").on_press(Message::EditCommand(None)),
+        ]
+        .align_y(Alignment::Center),
+        text(target).size(13)
+    ]
+    .spacing(6);
 
     let busy = app.is_busy();
     for c in app
@@ -38,9 +46,18 @@ pub fn view(app: &App) -> Element<'_, Message> {
             }
         }
         list = list.push(
-            button(content)
-                .on_press_maybe((!targets.is_empty() && !busy).then_some(Message::RunCommand(c.id)))
-                .width(Length::Fill),
+            row![
+                button(content)
+                    .on_press_maybe(
+                        (!targets.is_empty() && !busy).then_some(Message::RunCommand(c.id))
+                    )
+                    .width(Length::Fill),
+                button("✎")
+                    .style(button::text)
+                    .on_press(Message::EditCommand(Some(c.id))),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
         );
     }
     scrollable(list.padding(4))

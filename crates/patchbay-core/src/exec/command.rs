@@ -1,15 +1,35 @@
 use crate::config::CommandTemplate;
 
-/// Builds the command line sent to the server.
-///
-/// With `sudo = true` the whole script runs as root through `sudo -n sh -c '...'`
-/// (`-n` = never prompt: fails immediately if sudo would need a password, instead
-/// of hanging). Password-based sudo comes with the keyring in phase 4.
-pub fn remote_command(cmd: &CommandTemplate) -> String {
-    if cmd.sudo {
-        format!("sudo -n sh -c {}", shell_quote(&cmd.script))
-    } else {
-        cmd.script.clone()
+/// Command lines needed to run a template on a server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Plan {
+    /// Run as the login user.
+    Plain(String),
+    /// Run through sudo; how depends on whether sudo needs a password there.
+    Sudo {
+        /// `sudo -n`: works if sudo needs no password (NOPASSWD or root).
+        no_password: String,
+        /// `sudo -S`: the password is written to stdin, then stdin is redirected
+        /// to /dev/null so the script itself can never read the password.
+        with_password: String,
+    },
+}
+
+/// Exit 0 iff sudo works without a password (locale-independent check).
+pub const SUDO_NOPASSWD_CHECK: &str = "sudo -n true";
+/// Exit 0 iff the password on stdin is accepted (`-k`: ignore cached credentials).
+pub const SUDO_PASSWORD_CHECK: &str = "sudo -S -k -p '' true";
+
+pub fn plan(cmd: &CommandTemplate) -> Plan {
+    if !cmd.sudo {
+        return Plan::Plain(cmd.script.clone());
+    }
+    Plan::Sudo {
+        no_password: format!("sudo -n sh -c {}", shell_quote(&cmd.script)),
+        with_password: format!(
+            "sudo -S -p '' sh -c {}",
+            shell_quote(&format!("exec </dev/null; {}", cmd.script))
+        ),
     }
 }
 
@@ -34,8 +54,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            remote_command(&cmd),
-            "sudo -n sh -c 'apt-get update && apt-get -y upgrade'"
+            plan(&cmd),
+            Plan::Sudo {
+                no_password: "sudo -n sh -c 'apt-get update && apt-get -y upgrade'".into(),
+                with_password:
+                    "sudo -S -p '' sh -c 'exec </dev/null; apt-get update && apt-get -y upgrade'"
+                        .into(),
+            }
         );
     }
 }

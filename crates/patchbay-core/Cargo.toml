@@ -15,5 +15,6 @@ futures.workspace = true
 tokio-util.workspace = true
 russh.workspace = true
 uuid.workspace = true
+keyring.workspace = true
 directories.workspace = true
 tracing.workspace = true

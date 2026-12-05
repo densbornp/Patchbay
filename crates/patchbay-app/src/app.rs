@@ -1,16 +1,20 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
 use iced::widget::row;
 use iced::{Element, Task};
-use patchbay_core::SecretKind;
-use patchbay_core::config::{AuthMethod, CommandTemplate, Config, ConfigStore, Server};
-use patchbay_core::exec::{ExecEvent, JobId, RunRequest, RunStatus, run_job, run_on_server};
+use patchbay_core::config::{CommandTemplate, Config, ConfigStore, Server};
+use patchbay_core::exec::{
+    ExecEvent, JobId, RunRequest, RunStatus, run_job, run_on_server, test_connection,
+};
 use patchbay_core::ssh::{KnownHosts, OutputLine};
+use patchbay_core::{SecretKind, SecretStore};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::message::Message;
+use crate::forms::{CommandForm, ServerForm, TestState};
+use crate::message::{CommandFormMsg, Message, NewSecrets, ServerFormMsg};
 use crate::views;
 
 /// Output lines kept per server; older lines are dropped to keep the UI fast.
@@ -23,10 +27,10 @@ pub struct App {
     pub focused: Option<Uuid>,
     pub selected: HashSet<Uuid>,
     pub error: Option<String>,
+    pub store: Option<ConfigStore>,
     pub known_hosts: Option<KnownHosts>,
-    /// Passwords / passphrases entered this session, in memory only
-    /// (moves to the OS keyring in phase 4).
-    pub secrets: HashMap<Uuid, String>,
+    /// Passwords / passphrases: memory + OS keyring.
+    pub secrets: Arc<SecretStore>,
     pub job: Option<JobView>,
     pub dialog: Option<Dialog>,
     /// Host-key / password prompts raised by a running job, shown one after another.
@@ -111,7 +115,10 @@ pub enum Dialog {
         kind: SecretKind,
         input: String,
         retry: bool,
+        remember: bool,
     },
+    ServerForm(Box<ServerForm>),
+    CommandForm(Box<CommandForm>),
 }
 
 impl App {
@@ -125,6 +132,7 @@ impl App {
             }
         };
         app.known_hosts = Some(KnownHosts::next_to(store.path()));
+        app.store = Some(store.clone());
         let load = Task::perform(
             async move { store.load().await.map_err(|e| e.to_string()) },
             Message::ConfigLoaded,
@@ -142,6 +150,15 @@ impl App {
 
     pub fn command(&self, id: Uuid) -> Option<&CommandTemplate> {
         self.config.commands.iter().find(|c| c.id == id)
+    }
+
+    /// All tags used by any server, sorted.
+    pub fn tags(&self) -> BTreeSet<&str> {
+        self.config
+            .servers
+            .iter()
+            .flat_map(|s| s.tags.iter().map(String::as_str))
+            .collect()
     }
 
     pub fn is_busy(&self) -> bool {
@@ -171,6 +188,43 @@ impl App {
                 self.config = config;
             }
             Message::ConfigLoaded(Err(e)) => self.error = Some(e),
+            Message::ConfigSaved(Ok(())) => {}
+            Message::ConfigSaved(Err(e)) => {
+                self.error = Some(format!("Could not save config: {e}"))
+            }
+            Message::SelectTag(tag) => {
+                let ids: Vec<Uuid> = self
+                    .config
+                    .servers
+                    .iter()
+                    .filter(|s| s.tags.contains(&tag))
+                    .map(|s| s.id)
+                    .collect();
+                if ids.iter().all(|id| self.selected.contains(id)) {
+                    for id in ids {
+                        self.selected.remove(&id);
+                    }
+                } else {
+                    self.selected.extend(ids);
+                }
+            }
+            Message::EditServer(id) => {
+                let remember = self.secrets.keyring_available();
+                let form = match id.and_then(|id| self.server(id)) {
+                    Some(s) => ServerForm::edit(s, remember),
+                    None => ServerForm::new(remember),
+                };
+                self.dialog = Some(Dialog::ServerForm(Box::new(form)));
+            }
+            Message::EditCommand(id) => {
+                let form = match id.and_then(|id| self.command(id)) {
+                    Some(c) => CommandForm::edit(c),
+                    None => CommandForm::new(),
+                };
+                self.dialog = Some(Dialog::CommandForm(Box::new(form)));
+            }
+            Message::ServerForm(msg) => return self.on_server_form(msg),
+            Message::CommandForm(msg) => return self.on_command_form(msg),
             Message::ServerFocused(id) => self.focused = Some(id),
             Message::ServerToggled(id, on) => {
                 if on {
@@ -241,11 +295,31 @@ impl App {
                     *input = value;
                 }
             }
-            Message::SubmitSecret => {
-                if let Some(Dialog::Secret { server, input, .. }) = self.dialog.take() {
-                    self.secrets.insert(server, input);
-                    return Task::batch([self.retry(server), self.next_prompt()]);
+            Message::SecretRemember(on) => {
+                if let Some(Dialog::Secret { remember, .. }) = &mut self.dialog {
+                    *remember = on;
                 }
+            }
+            Message::SubmitSecret => {
+                if let Some(Dialog::Secret {
+                    server,
+                    kind,
+                    input,
+                    remember,
+                    ..
+                }) = self.dialog.take()
+                {
+                    let store = self
+                        .store_secrets(server, vec![(kind, input)], remember)
+                        .map(move |r| Message::SecretStored(server, r));
+                    return Task::batch([store, self.next_prompt()]);
+                }
+            }
+            Message::SecretStored(server, result) => {
+                if let Err(e) = result {
+                    self.error = Some(format!("Could not save to the keyring: {e}"));
+                }
+                return self.retry(server);
             }
             Message::CloseDialog => {
                 self.dialog = None;
@@ -294,7 +368,7 @@ impl App {
             command: self.command(command)?.clone(),
             settings: self.config.settings.clone(),
             known_hosts: self.known_hosts.clone()?,
-            secret: self.secrets.get(&server).cloned(),
+            secrets: self.secrets.clone(),
         })
     }
 
@@ -409,33 +483,215 @@ impl App {
         if self.job.as_ref()?.cancel.is_cancelled() {
             return None;
         }
+        let secret = |kind, retry| Dialog::Secret {
+            server,
+            kind,
+            input: String::new(),
+            retry,
+            remember: self.secrets.keyring_available(),
+        };
         match status {
             RunStatus::HostKeyUnknown { fingerprint, key } => Some(Dialog::HostKey {
                 server,
                 fingerprint: fingerprint.clone(),
                 key: key.clone(),
             }),
-            RunStatus::NeedsSecret(kind) => Some(Dialog::Secret {
-                server,
-                kind: *kind,
-                input: String::new(),
-                retry: false,
-            }),
-            // A cached secret was wrong: forget it and ask again.
-            RunStatus::AuthFailed(_) if self.secrets.remove(&server).is_some() => {
-                let kind = match self.server(server).map(|s| &s.auth) {
-                    Some(AuthMethod::Password) => SecretKind::Password,
-                    _ => SecretKind::KeyPassphrase,
-                };
-                Some(Dialog::Secret {
-                    server,
-                    kind,
-                    input: String::new(),
-                    retry: true,
-                })
-            }
+            RunStatus::NeedsSecret(kind) => Some(secret(*kind, false)),
+            RunStatus::SecretRejected(kind) => Some(secret(*kind, true)),
             _ => None,
         }
+    }
+
+    /// Stores secrets (keyring access blocks, so it runs off the UI thread).
+    fn store_secrets(
+        &self,
+        server: Uuid,
+        secrets: NewSecrets,
+        remember: bool,
+    ) -> Task<Result<(), String>> {
+        let store = self.secrets.clone();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    secrets
+                        .into_iter()
+                        .try_for_each(|(kind, value)| store.set(server, kind, value, remember))
+                })
+                .await
+                .map_err(|e| e.to_string())?
+            },
+            |r| r,
+        )
+    }
+
+    fn save_config(&self) -> Task<Message> {
+        let Some(store) = self.store.clone() else {
+            return Task::none();
+        };
+        let config = self.config.clone();
+        Task::perform(
+            async move { store.save(&config).await.map_err(|e| e.to_string()) },
+            Message::ConfigSaved,
+        )
+    }
+
+    fn on_server_form(&mut self, msg: ServerFormMsg) -> Task<Message> {
+        let Some(Dialog::ServerForm(form)) = &mut self.dialog else {
+            return Task::none();
+        };
+        match msg {
+            ServerFormMsg::Name(v) => form.name = v,
+            ServerFormMsg::Host(v) => form.host = v,
+            ServerFormMsg::Port(v) => form.port = v,
+            ServerFormMsg::User(v) => form.user = v,
+            ServerFormMsg::Auth(v) => form.auth = v,
+            ServerFormMsg::KeyPath(v) => form.key_path = v,
+            ServerFormMsg::Tags(v) => form.tags = v,
+            ServerFormMsg::Secret(v) => form.secret = v,
+            ServerFormMsg::SudoPassword(v) => form.sudo_password = v,
+            ServerFormMsg::Remember(v) => form.remember = v,
+            ServerFormMsg::Test => {
+                let server = match form.to_server(&self.config) {
+                    Ok(s) => s,
+                    Err(errors) => {
+                        form.errors = errors;
+                        return Task::none();
+                    }
+                };
+                form.errors.clear();
+                form.test = TestState::Running;
+                // A password typed into the form is tried without storing it yet.
+                let secrets = match (form.auth.secret(), form.secret.is_empty()) {
+                    (Some(kind), false) => {
+                        let tmp = SecretStore::memory_only();
+                        let _ = tmp.set(server.id, kind, form.secret.clone(), false);
+                        Arc::new(tmp)
+                    }
+                    _ => self.secrets.clone(),
+                };
+                let (Some(known_hosts), settings) =
+                    (self.known_hosts.clone(), self.config.settings.clone())
+                else {
+                    return Task::none();
+                };
+                let id = server.id;
+                return Task::perform(
+                    test_connection(server, settings, known_hosts, secrets),
+                    move |status| Message::ServerForm(ServerFormMsg::TestDone(id, status)),
+                );
+            }
+            ServerFormMsg::TestDone(id, status) => {
+                if form.id == id {
+                    form.test = TestState::Done(status);
+                }
+            }
+            ServerFormMsg::TrustKey => {
+                if let TestState::Done(RunStatus::HostKeyUnknown { key, .. }) = &form.test
+                    && let Some(kh) = &self.known_hosts
+                {
+                    let port = form.port.trim().parse().unwrap_or(22);
+                    if let Err(e) = kh.trust(form.host.trim(), port, key) {
+                        form.errors = vec![format!("Could not save host key: {e}")];
+                        return Task::none();
+                    }
+                    return self.on_server_form(ServerFormMsg::Test);
+                }
+            }
+            ServerFormMsg::Save => {
+                let server = match form.to_server(&self.config) {
+                    Ok(s) => s,
+                    Err(errors) => {
+                        form.errors = errors;
+                        return Task::none();
+                    }
+                };
+                let mut new_secrets = vec![];
+                if let (Some(kind), false) = (form.auth.secret(), form.secret.is_empty()) {
+                    new_secrets.push((kind, form.secret.clone()));
+                }
+                if !form.sudo_password.is_empty() {
+                    new_secrets.push((SecretKind::SudoPassword, form.sudo_password.clone()));
+                }
+                let remember = form.remember;
+                let id = server.id;
+                match self.config.servers.iter_mut().find(|s| s.id == id) {
+                    Some(existing) => *existing = server,
+                    None => self.config.servers.push(server),
+                }
+                if self.focused.is_none() {
+                    self.focused = Some(id);
+                }
+                self.dialog = None;
+                let store = self
+                    .store_secrets(id, new_secrets, remember)
+                    .map(|r| Message::ConfigSaved(r.map_err(|e| format!("keyring: {e}"))));
+                return Task::batch([self.save_config(), store, self.next_prompt()]);
+            }
+            ServerFormMsg::Delete => {
+                if !form.confirm_delete {
+                    form.confirm_delete = true;
+                    return Task::none();
+                }
+                let id = form.id;
+                self.config.servers.retain(|s| s.id != id);
+                self.selected.remove(&id);
+                if self.focused == Some(id) {
+                    self.focused = self.config.servers.first().map(|s| s.id);
+                }
+                self.dialog = None;
+                let secrets = self.secrets.clone();
+                let forget = Task::perform(
+                    async move {
+                        let _ =
+                            tokio::task::spawn_blocking(move || secrets.forget_server(id)).await;
+                    },
+                    |()| Message::ConfigSaved(Ok(())),
+                );
+                return Task::batch([self.save_config(), forget, self.next_prompt()]);
+            }
+        }
+        Task::none()
+    }
+
+    fn on_command_form(&mut self, msg: CommandFormMsg) -> Task<Message> {
+        let Some(Dialog::CommandForm(form)) = &mut self.dialog else {
+            return Task::none();
+        };
+        match msg {
+            CommandFormMsg::Name(v) => form.name = v,
+            CommandFormMsg::Description(v) => form.description = v,
+            CommandFormMsg::Script(action) => form.script.perform(action),
+            CommandFormMsg::Sudo(v) => form.sudo = v,
+            CommandFormMsg::Confirm(v) => form.confirm = v,
+            CommandFormMsg::Timeout(v) => form.timeout = v,
+            CommandFormMsg::Tags(v) => form.only_tags = v,
+            CommandFormMsg::Save => {
+                let command = match form.to_command(&self.config) {
+                    Ok(c) => c,
+                    Err(errors) => {
+                        form.errors = errors;
+                        return Task::none();
+                    }
+                };
+                match self.config.commands.iter_mut().find(|c| c.id == command.id) {
+                    Some(existing) => *existing = command,
+                    None => self.config.commands.push(command),
+                }
+                self.dialog = None;
+                return Task::batch([self.save_config(), self.next_prompt()]);
+            }
+            CommandFormMsg::Delete => {
+                if !form.confirm_delete {
+                    form.confirm_delete = true;
+                    return Task::none();
+                }
+                let id = form.id;
+                self.config.commands.retain(|c| c.id != id);
+                self.dialog = None;
+                return Task::batch([self.save_config(), self.next_prompt()]);
+            }
+        }
+        Task::none()
     }
 
     pub fn view(&self) -> Element<'_, Message> {
