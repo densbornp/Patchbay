@@ -51,7 +51,11 @@ Patchbay/
 │           ├── main.rs
 │           ├── app.rs            # App state + update()
 │           ├── message.rs        # all UI messages
-│           ├── forms.rs          # server/command editor state + validation
+│           ├── forms.rs          # server/command/settings editor state + validation
+│           ├── theme.rs          # theme presets, accents, resolve(appearance, os mode)
+│           ├── style.rs          # widget styles derived from the palette
+│           ├── icons.rs          # built-in SVG icons
+│           ├── dev.rs            # `screenshot` feature: render a scene to PNG
 │           └── views/            # servers | commands | output panes, dialogs, forms
 ├── scripts/dev-sshd.sh           # local throwaway sshd + demo config for GUI testing
 ├── examples/patchbay.example.toml
@@ -167,10 +171,24 @@ and leaves the door open for a `patchbay` CLI later.
   Port, IdentityFile, applying wildcard/negated blocks with ssh's first-value-wins
   rule. Already added hosts and hosts that need `ProxyJump`/`ProxyCommand` are
   shown but can't be ticked.
-- Theme follows the OS light/dark setting (iced default, incl. Linux portal).
+- Theme follows the OS light/dark setting (iced default, incl. Linux portal);
+  replaced by the theme settings below.
 - Keyboard shortcuts (see README).
 - Tests: pool reuse / settings change / reconnect after dropped connection / idle
   eviction, history save/list/prune/overwrite/text export, ssh_config parsing.
+
+### UI redesign & themes ✅
+- Modern look: sidebar with search and tag chips, command cards with badges and a
+  primary Run button, output header card with progress/stats, segmented server tabs,
+  always-dark terminal, modal dialogs with icons. Hand-drawn SVG icon set (`icons.rs`),
+  all widget styles in `style.rs` derived from the active palette, so every theme works.
+- Settings dialog (`Ctrl+,`): theme (System, Patchbay Light/Dark, all iced built-ins),
+  accent colour override, interface size (0.9 / 1.0 / 1.15), plus the connection
+  settings (servers at once, timeouts). Live preview, Cancel restores. Stored in
+  `[appearance]` in the config.
+- Dev feature `screenshot` renders scenes to PNG for visual checks.
+- Tests: theme resolution (system follows OS mode, built-in by name with accent, every
+  offered option resolves).
 
 ### Phase 6 – Packaging & release
 - GitHub Actions release workflow on tag:

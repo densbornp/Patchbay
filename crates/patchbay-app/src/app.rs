@@ -16,8 +16,8 @@ use patchbay_core::{SecretKind, SecretStore};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::forms::{CommandForm, ServerForm, TestState};
-use crate::message::{CommandFormMsg, Message, NewSecrets, ServerFormMsg};
+use crate::forms::{CommandForm, ServerForm, SettingsForm, TestState};
+use crate::message::{CommandFormMsg, Message, NewSecrets, ServerFormMsg, SettingsMsg};
 use crate::views;
 
 /// Output lines kept per server; older lines are dropped to keep the UI fast.
@@ -39,6 +39,10 @@ pub struct App {
     pub history: Option<HistoryStore>,
     /// Short success message (e.g. "Exported to …").
     pub notice: Option<String>,
+    /// Light/dark mode of the OS (for the "Follow system" theme).
+    pub system_mode: iced::theme::Mode,
+    /// Server search in the sidebar.
+    pub search: String,
     pub job: Option<JobView>,
     pub dialog: Option<Dialog>,
     /// Host-key / password prompts raised by a running job, shown one after another.
@@ -225,6 +229,7 @@ pub enum Dialog {
     CommandForm(Box<CommandForm>),
     History(Vec<JobSummary>),
     Import(Vec<ImportRow>),
+    Settings(Box<SettingsForm>),
 }
 
 /// A host from ~/.ssh/config in the import dialog.
@@ -255,7 +260,12 @@ impl App {
             async move { store.load().await.map_err(|e| e.to_string()) },
             Message::ConfigLoaded,
         );
-        (app, load)
+        let mode = iced::system::theme().map(Message::SystemTheme);
+        #[cfg(feature = "screenshot")]
+        if crate::dev::enabled() {
+            return (app, Task::batch([load, mode, crate::dev::start()]));
+        }
+        (app, Task::batch([load, mode]))
     }
 
     pub fn server(&self, id: Uuid) -> Option<&Server> {
@@ -477,6 +487,24 @@ impl App {
                 }
             }
             Message::Shortcut(shortcut) => return self.on_shortcut(shortcut),
+            Message::Search(q) => self.search = q,
+            Message::SystemTheme(mode) => self.system_mode = mode,
+            Message::OpenSettings => {
+                self.dialog = Some(Dialog::Settings(Box::new(SettingsForm::new(&self.config))));
+            }
+            Message::Settings(msg) => return self.on_settings(msg),
+            #[cfg(feature = "screenshot")]
+            Message::DevScene => {
+                if let Ok(theme) = std::env::var("PATCHBAY_THEME") {
+                    self.config.appearance.theme = theme;
+                }
+                if let Ok(accent) = std::env::var("PATCHBAY_ACCENT") {
+                    self.config.appearance.accent = Some(accent);
+                }
+                return crate::dev::scene(self);
+            }
+            #[cfg(feature = "screenshot")]
+            Message::DevShot(shot) => return crate::dev::save(&shot),
             Message::CommandForm(msg) => return self.on_command_form(msg),
             Message::ServerFocused(id) => self.focused = Some(id),
             Message::ServerToggled(id, on) => {
@@ -582,6 +610,9 @@ impl App {
                 return self.retry(server);
             }
             Message::CloseDialog => {
+                if matches!(self.dialog, Some(Dialog::Settings(_))) {
+                    return self.on_settings(SettingsMsg::Cancel);
+                }
                 self.dialog = None;
                 return self.next_prompt();
             }
@@ -631,6 +662,11 @@ impl App {
             secrets: self.secrets.clone(),
             pool: self.pool.clone(),
         })
+    }
+
+    #[cfg(feature = "screenshot")]
+    pub fn dev_start_job(&mut self, command: Uuid, servers: Vec<Uuid>) -> Task<Message> {
+        self.start_job(command, servers)
     }
 
     fn start_job(&mut self, command: Uuid, servers: Vec<Uuid>) -> Task<Message> {
@@ -972,6 +1008,44 @@ impl App {
         Task::none()
     }
 
+    fn on_settings(&mut self, msg: SettingsMsg) -> Task<Message> {
+        let Some(Dialog::Settings(form)) = &mut self.dialog else {
+            return Task::none();
+        };
+        let look = &mut self.config.appearance;
+        match msg {
+            // Appearance: live preview, reverted on cancel.
+            SettingsMsg::Theme(id) => look.theme = id,
+            SettingsMsg::Accent(accent) => look.accent = accent,
+            SettingsMsg::Scale(scale) => look.scale = scale,
+            SettingsMsg::MaxParallel(v) => form.max_parallel = v,
+            SettingsMsg::ConnectTimeout(v) => form.connect_timeout = v,
+            SettingsMsg::CommandTimeout(v) => form.command_timeout = v,
+            SettingsMsg::Cancel => {
+                *look = form.original.clone();
+                self.dialog = None;
+                return self.next_prompt();
+            }
+            SettingsMsg::Save => match form.to_settings() {
+                Ok(settings) => {
+                    self.config.settings = settings;
+                    self.dialog = None;
+                    return Task::batch([self.save_config(), self.next_prompt()]);
+                }
+                Err(errors) => form.errors = errors,
+            },
+        }
+        Task::none()
+    }
+
+    pub fn theme(&self) -> iced::Theme {
+        crate::theme::resolve(&self.config.appearance, self.system_mode)
+    }
+
+    pub fn scale_factor(&self) -> f32 {
+        self.config.appearance.scale.clamp(0.75, 1.5)
+    }
+
     fn save_history(&self) -> Task<Message> {
         let (Some(job), Some(history)) = (&self.job, self.history.clone()) else {
             return Task::none();
@@ -1047,6 +1121,7 @@ impl App {
             (Shortcut::History, None) => self.update(Message::ShowHistory),
             (Shortcut::Copy, None) => self.update(Message::CopyOutput),
             (Shortcut::Export, None) => self.update(Message::ExportOutput),
+            (Shortcut::Settings, None) => self.update(Message::OpenSettings),
             (Shortcut::Escape, None) if self.is_busy() => self.update(Message::CancelJob),
             _ => Task::none(),
         }
@@ -1056,17 +1131,30 @@ impl App {
         iced::Subscription::batch([
             iced::time::every(Duration::from_secs(30)).map(|_| Message::PoolTick),
             iced::keyboard::listen().filter_map(shortcut),
+            iced::system::theme_changes().map(Message::SystemTheme),
         ])
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        let main = row![
+        let divider = || {
+            iced::widget::container(iced::widget::Space::new())
+                .width(1)
+                .height(iced::Length::Fill)
+                .style(|t: &iced::Theme| iced::widget::container::Style {
+                    background: Some(crate::style::line(t).into()),
+                    ..Default::default()
+                })
+        };
+        let main = iced::widget::container(row![
             views::servers::view(self),
+            divider(),
             views::commands::view(self),
+            divider(),
             views::output::view(self)
-        ]
-        .spacing(8)
-        .padding(8);
+        ])
+        .width(iced::Length::Fill)
+        .height(iced::Length::Fill)
+        .style(crate::style::app_background);
         match &self.dialog {
             Some(dialog) => views::dialog::modal(main, views::dialog::view(self, dialog)),
             None => main.into(),
@@ -1105,6 +1193,7 @@ pub enum Shortcut {
     History,
     Copy,
     Export,
+    Settings,
 }
 
 /// Keyboard shortcuts (only keys no focused widget used).
@@ -1124,6 +1213,7 @@ fn shortcut(event: iced::keyboard::Event) -> Option<Message> {
             ("h", _) => Shortcut::History,
             ("c" | "C", true) => Shortcut::Copy,
             ("e", _) => Shortcut::Export,
+            (",", _) => Shortcut::Settings,
             _ => return None,
         },
         _ => return None,

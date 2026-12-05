@@ -1,86 +1,226 @@
-use iced::widget::{button, checkbox, column, row, scrollable, text};
-use iced::{Alignment, Element, Length};
+//! Sidebar: brand, search, tags, server list.
 
-use crate::app::App;
+use iced::widget::{button, checkbox, column, container, row, text, text_input};
+use iced::{Alignment, Element, Length, Theme};
+
+use super::ui::{self, BOLD};
+use crate::app::{App, RunPhase};
+use crate::icons::{Icon, tinted};
 use crate::message::Message;
+use crate::style;
+use patchbay_core::exec::RunStatus;
 
-/// Left pane: server list. Click = focus (single-server mode),
-/// checkbox / tag = selection for broadcasts.
 pub fn view(app: &App) -> Element<'_, Message> {
-    let servers = &app.config.servers;
-    let all = !servers.is_empty() && app.selected.len() == servers.len();
-    let mut list = column![
-        row![
-            text("Servers").size(20).width(Length::Fill),
-            button(text("Import").size(13))
-                .style(button::secondary)
-                .padding([3, 8])
-                .on_press(Message::ImportSshConfig),
-            button("+ Add").on_press(Message::EditServer(None)),
+    let brand = row![
+        container(tinted(Icon::Logo, 18.0, |t: &Theme| {
+            t.extended_palette().primary.base.text
+        }))
+        .padding(6)
+        .style(style::logo),
+        column![
+            text("Patchbay").size(16).font(BOLD),
+            ui::muted("Server updates over SSH").size(11),
         ]
-        .spacing(4)
-        .align_y(Alignment::Center),
-        checkbox(all)
-            .label("Select all")
-            .on_toggle(Message::SelectAll)
+        .spacing(1),
+        ui::hspace(),
+        ui::icon_button(Icon::Settings, "Settings", Some(Message::OpenSettings)),
     ]
-    .spacing(6);
+    .spacing(10)
+    .align_y(Alignment::Center);
+
+    let search = text_input("Search servers…", &app.search)
+        .on_input(Message::Search)
+        .padding([8, 10])
+        .size(14)
+        .style(style::input);
+
+    let servers = &app.config.servers;
+    let selected = app.selected.len();
+    let header = row![
+        ui::section("Servers"),
+        ui::muted(format!("{}", servers.len())),
+        ui::hspace(),
+        ui::icon_button(
+            Icon::Import,
+            "Import from ~/.ssh/config",
+            Some(Message::ImportSshConfig)
+        ),
+        ui::icon_button(
+            Icon::Plus,
+            "Add server  (Ctrl+N)",
+            Some(Message::EditServer(None))
+        ),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
+    let all = !servers.is_empty() && selected == servers.len();
+    let selection = row![
+        checkbox(all)
+            .label(if selected == 0 {
+                "Select all".to_string()
+            } else {
+                format!("{selected} selected")
+            })
+            .size(15)
+            .text_size(13)
+            .on_toggle(Message::SelectAll),
+    ]
+    .align_y(Alignment::Center);
+
+    let mut col = column![brand, search].spacing(14);
 
     let tags = app.tags();
     if !tags.is_empty() {
-        let mut chips = row![text("Select:").size(12)]
-            .spacing(4)
-            .align_y(Alignment::Center);
+        let mut chips = row![].spacing(6);
         for tag in tags {
-            let ids = servers.iter().filter(|s| s.tags.iter().any(|t| t == tag));
-            let on = ids.clone().all(|s| app.selected.contains(&s.id));
+            let on = servers
+                .iter()
+                .filter(|s| s.tags.iter().any(|t| t == tag))
+                .all(|s| app.selected.contains(&s.id));
             chips = chips.push(
                 button(text(tag).size(12))
-                    .style(if on {
-                        button::primary
-                    } else {
-                        button::secondary
-                    })
-                    .padding([2, 8])
+                    .padding([3, 10])
+                    .style(style::chip(on))
                     .on_press(Message::SelectTag(tag.to_string())),
             );
         }
-        list = list.push(chips.wrap());
-    }
-
-    if servers.is_empty() {
-        list = list.push(text("No servers yet – click \"+ Add\".").size(13));
-    }
-
-    for s in servers {
-        let id = s.id;
-        let style = if app.focused == Some(id) {
-            button::primary
-        } else {
-            button::secondary
-        };
-        let mut detail = format!("{}@{}:{}", s.user, s.host, s.port);
-        if !s.tags.is_empty() {
-            detail += &format!("  · {}", s.tags.join(", "));
-        }
-        let label = column![text(&s.name), text(detail).size(12)];
-        list = list.push(
-            row![
-                checkbox(app.selected.contains(&id))
-                    .on_toggle(move |on| Message::ServerToggled(id, on)),
-                button(label)
-                    .style(style)
-                    .on_press(Message::ServerFocused(id))
-                    .width(Length::Fill),
-                button("✎")
-                    .style(button::text)
-                    .on_press(Message::EditServer(Some(id))),
+        col = col.push(
+            column![
+                ui::section("Select by tag"),
+                chips.wrap().vertical_spacing(6)
             ]
-            .spacing(6)
-            .align_y(Alignment::Center),
+            .spacing(8),
         );
     }
-    scrollable(list.padding(4))
-        .width(Length::FillPortion(2))
+
+    col = col.push(column![header, selection].spacing(4));
+
+    let q = app.search.trim().to_lowercase();
+    let mut list = column![].spacing(2);
+    let mut shown = 0;
+    for s in servers.iter().filter(|s| {
+        q.is_empty()
+            || s.name.to_lowercase().contains(&q)
+            || s.host.to_lowercase().contains(&q)
+            || s.tags.iter().any(|t| t.to_lowercase().contains(&q))
+    }) {
+        shown += 1;
+        let id = s.id;
+        let dot_color = status_color(app, id);
+        let detail = format!(
+            "{}@{}{}",
+            s.user,
+            s.host,
+            if s.port == 22 {
+                String::new()
+            } else {
+                format!(":{}", s.port)
+            }
+        );
+        let info = column![
+            text(&s.name).size(14).font(BOLD),
+            ui::muted(detail).size(12),
+        ]
+        .spacing(1)
+        .width(Length::Fill);
+        let row_content = row![
+            checkbox(app.selected.contains(&id))
+                .size(15)
+                .on_toggle(move |on| Message::ServerToggled(id, on)),
+            ui::status_dot(dot_color),
+            info,
+            ui::icon_button(
+                Icon::Edit,
+                "Edit server",
+                Some(Message::EditServer(Some(id)))
+            ),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        list = list.push(
+            button(row_content)
+                .padding([6, 8])
+                .width(Length::Fill)
+                .style(style::list_row(app.focused == Some(id)))
+                .on_press(Message::ServerFocused(id)),
+        );
+    }
+    if servers.is_empty() {
+        list = list.push(
+            container(
+                column![
+                    tinted(Icon::Server, 28.0, style::muted),
+                    text("No servers yet").size(14).font(BOLD),
+                    ui::muted("Add one, or import your ~/.ssh/config."),
+                    row![
+                        ui::labeled(
+                            Icon::Plus,
+                            "Add server",
+                            style::secondary,
+                            Some(Message::EditServer(None))
+                        ),
+                        ui::labeled(
+                            Icon::Import,
+                            "Import",
+                            style::secondary,
+                            Some(Message::ImportSshConfig)
+                        ),
+                    ]
+                    .spacing(8)
+                ]
+                .spacing(8)
+                .align_x(Alignment::Center),
+            )
+            .padding([24, 8])
+            .center_x(Length::Fill),
+        );
+    } else if shown == 0 {
+        list = list.push(container(ui::muted("No server matches the search.")).padding(10));
+    }
+
+    col = col.push(ui::vscroll(list).height(Length::Fill));
+
+    container(col.padding(16))
+        .width(Length::Fixed(style::SIDEBAR_WIDTH))
+        .height(Length::Fill)
+        .style(style::sidebar)
         .into()
+}
+
+/// Dot colour from the server's state in the current job.
+fn status_color(app: &App, server: uuid::Uuid) -> impl Fn(&Theme) -> iced::Color + 'static {
+    #[derive(Clone, Copy)]
+    enum S {
+        None,
+        Busy,
+        Ok,
+        Bad,
+        Attention,
+    }
+    let s = match app.job.as_ref().and_then(|j| j.runs.get(&server)) {
+        None => S::None,
+        Some(r) => match &r.phase {
+            RunPhase::Queued | RunPhase::Connecting | RunPhase::Running => S::Busy,
+            RunPhase::Done(RunStatus::Success, _) => S::Ok,
+            RunPhase::Done(
+                RunStatus::HostKeyUnknown { .. }
+                | RunStatus::NeedsSecret { .. }
+                | RunStatus::SecretRejected { .. }
+                | RunStatus::Cancelled,
+                _,
+            ) => S::Attention,
+            RunPhase::Done(..) => S::Bad,
+        },
+    };
+    move |t: &Theme| {
+        let p = t.palette();
+        match s {
+            S::None => style::alpha(style::muted(t), 0.45),
+            S::Busy => p.primary,
+            S::Ok => p.success,
+            S::Bad => p.danger,
+            S::Attention => p.warning,
+        }
+    }
 }

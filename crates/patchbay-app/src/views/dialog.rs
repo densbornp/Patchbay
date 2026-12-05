@@ -1,80 +1,111 @@
 use iced::widget::{
-    button, center, checkbox, column, container, opaque, row, scrollable, stack, text, text_input,
+    button, center, checkbox, column, container, mouse_area, opaque, row, scrollable, stack, text,
+    text_input,
 };
-use iced::{Color, Element, Font, Length};
+use iced::{Alignment, Element, Font, Length, Theme};
 use patchbay_core::SecretKind;
 
+use super::ui::{self, BOLD};
 use crate::app::{App, Dialog, ImportRow};
+use crate::icons::{Icon, tinted};
 use crate::message::Message;
+use crate::style;
 
-/// Puts `dialog` on top of `base`, dimming and blocking the background.
+/// Puts `dialog` on top of `base`, dimming the background. Clicking the
+/// backdrop does nothing (dialogs close with Cancel / Esc).
 pub fn modal<'a>(
     base: impl Into<Element<'a, Message>>,
     dialog: Element<'a, Message>,
 ) -> Element<'a, Message> {
-    let backdrop = center(opaque(dialog)).style(|_| container::Style {
-        background: Some(
-            Color {
-                a: 0.6,
-                ..Color::BLACK
-            }
-            .into(),
-        ),
-        ..Default::default()
-    });
-    stack![base.into(), opaque(backdrop)].into()
+    let backdrop = center(opaque(dialog)).padding(24).style(style::backdrop);
+    stack![base.into(), opaque(mouse_area(backdrop))].into()
+}
+
+/// Dialog window: title bar with icon and close button, body, footer.
+pub fn frame<'a>(
+    i: Icon,
+    title: impl text::IntoFragment<'a>,
+    body: impl Into<Element<'a, Message>>,
+    footer: impl Into<Element<'a, Message>>,
+    width: f32,
+) -> Element<'a, Message> {
+    let head = row![
+        container(tinted(i, 16.0, |t: &Theme| t.palette().primary))
+            .padding(7)
+            .style(|t: &Theme| style::badge(t.palette().primary)(t)),
+        text(title).size(17).font(BOLD).width(Length::Fill),
+        ui::icon_button(Icon::Close, "Close  (Esc)", Some(Message::CloseDialog)),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+    container(
+        column![
+            head,
+            body.into(),
+            container(footer.into()).width(Length::Fill),
+        ]
+        .spacing(18),
+    )
+    .padding(22)
+    .max_width(width)
+    .style(style::dialog)
+    .into()
+}
+
+fn footer<'a>(items: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+    let mut r = row![ui::hspace()].spacing(8).align_y(Alignment::Center);
+    for i in items {
+        r = r.push(i);
+    }
+    r.into()
+}
+
+fn cancel<'a>(label: &'a str) -> Element<'a, Message> {
+    ui::text_button(label, style::secondary, Some(Message::CloseDialog)).into()
 }
 
 pub fn view<'a>(app: &'a App, dialog: &'a Dialog) -> Element<'a, Message> {
-    let cancel = || {
-        button("Cancel")
-            .style(button::secondary)
-            .on_press(Message::CloseDialog)
-    };
-
-    let body: Element<'a, Message> = match dialog {
+    match dialog {
         Dialog::Confirm {
             command,
             servers,
             skipped,
         } => {
             let cmd = app.command(*command);
+            let name = cmd.map_or("?", |c| c.name.as_str());
             let title = match servers.len() {
-                1 => format!(
-                    "Run \"{}\" on {}?",
-                    cmd.map_or("?", |c| c.name.as_str()),
-                    app.server_name(servers[0])
-                ),
-                n => format!(
-                    "Run \"{}\" on {n} servers?",
-                    cmd.map_or("?", |c| c.name.as_str())
-                ),
+                1 => format!("Run \"{name}\"?"),
+                n => format!("Run \"{name}\" on {n} servers?"),
             };
-            let mut col = column![
-                text(title).size(20),
-                text(cmd.map_or("", |c| c.script.as_str()))
-                    .font(Font::MONOSPACE)
-                    .size(13),
+            let mut body = column![
+                container(
+                    text(cmd.map_or("", |c| c.script.as_str()))
+                        .font(Font::MONOSPACE)
+                        .size(13)
+                )
+                .padding([10, 12])
+                .width(Length::Fill)
+                .style(style::terminal),
             ]
             .spacing(12);
+            let mut chips = row![].spacing(6);
+            for &s in servers {
+                chips = chips.push(ui::badge(Some(Icon::Server), app.server_name(s), |t: &Theme| {
+                    t.palette().primary
+                }));
+            }
+            body = body.push(
+                column![
+                    ui::section("Targets"),
+                    scrollable(chips.wrap().vertical_spacing(6)).height(Length::Shrink)
+                ]
+                .spacing(8),
+            );
             if servers.len() > 1 {
-                let names = servers
-                    .iter()
-                    .map(|&s| format!("• {}", app.server_name(s)))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                col = col.push(
-                    scrollable(text(names))
-                        .height(Length::Shrink)
-                        .height(Length::Fixed((servers.len() as f32 * 22.0).min(220.0))),
-                );
-                col = col.push(
-                    text(format!(
-                        "Runs on up to {} servers at the same time.",
-                        app.config.settings.max_parallel
-                    ))
-                    .size(12),
-                );
+                body = body.push(ui::muted(format!(
+                    "Up to {} servers run at the same time.",
+                    app.config.settings.max_parallel
+                )));
             }
             if !skipped.is_empty() {
                 let names = skipped
@@ -82,45 +113,45 @@ pub fn view<'a>(app: &'a App, dialog: &'a Dialog) -> Element<'a, Message> {
                     .map(|&s| app.server_name(s))
                     .collect::<Vec<_>>()
                     .join(", ");
-                col = col.push(
-                    text(format!("Skipped (command does not apply): {names}"))
-                        .size(12)
-                        .style(text::warning),
-                );
+                body = body.push(ui::banner(
+                    Icon::Tag,
+                    format!("Skipped, command does not apply: {names}"),
+                    |t: &Theme| t.palette().warning,
+                ));
             }
-            let style = if cmd.is_some_and(|c| c.confirm) {
-                button::danger
-            } else {
-                button::primary
-            };
-            col.push(
-                row![
-                    cancel(),
-                    button("Run").style(style).on_press(Message::ConfirmRun)
-                ]
-                .spacing(8),
+            let dangerous = cmd.is_some_and(|c| c.confirm);
+            let run = ui::labeled_filled(
+                Icon::Play,
+                "Run",
+                if dangerous { style::danger } else { style::primary },
+                Some(Message::ConfirmRun),
+            );
+            frame(
+                if dangerous { Icon::Shield } else { Icon::Play },
+                title,
+                body,
+                footer(vec![cancel("Cancel"), run.into()]),
+                560.0,
             )
-            .into()
         }
-        Dialog::ConfirmCancel => column![
-            text("Cancel the running command?").size(20),
-            text(
-                "Running commands get SIGTERM and 5 seconds to stop. Interrupting a package \
-                 manager mid-upgrade can leave it half-finished (e.g. `dpkg --configure -a` \
-                 needed afterwards). Servers that have not started yet are skipped."
-            ),
-            row![
-                button("Keep running")
-                    .style(button::secondary)
-                    .on_press(Message::CloseDialog),
-                button("Cancel command")
-                    .style(button::danger)
-                    .on_press(Message::ConfirmCancel)
+        Dialog::ConfirmCancel => frame(
+            Icon::Stop,
+            "Cancel the running command?",
+            column![
+                text("Running commands get SIGTERM and 5 seconds to stop. Servers that have not started yet are skipped.").size(14),
+                ui::banner(
+                    Icon::Alert,
+                    "Interrupting a package manager mid-upgrade can leave it half-finished (e.g. `dpkg --configure -a` needed afterwards).",
+                    |t: &Theme| t.palette().warning,
+                ),
             ]
-            .spacing(8),
-        ]
-        .spacing(12)
-        .into(),
+            .spacing(12),
+            footer(vec![
+                cancel("Keep running"),
+                ui::labeled_filled(Icon::Stop, "Cancel command", style::danger, Some(Message::ConfirmCancel)).into(),
+            ]),
+            520.0,
+        ),
         Dialog::HostKey {
             server,
             fingerprint,
@@ -129,23 +160,28 @@ pub fn view<'a>(app: &'a App, dialog: &'a Dialog) -> Element<'a, Message> {
             let host = app
                 .server(*server)
                 .map_or(String::new(), |s| format!("{}:{}", s.host, s.port));
-            column![
-                text("Unknown host key").size(20),
-                text(format!(
-                    "Patchbay has never connected to {} ({host}) before. Compare this \
-                     fingerprint with the one on the server \
-                     (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`) before trusting it.",
-                    app.server_name(*server)
-                )),
-                text(fingerprint.as_str()).font(Font::MONOSPACE),
-                row![
-                    cancel(),
-                    button("Trust and connect").on_press(Message::AcceptHostKey)
+            frame(
+                Icon::Shield,
+                "Unknown host key",
+                column![
+                    text(format!(
+                        "Patchbay has never connected to {} ({host}) before.",
+                        app.server_name(*server)
+                    ))
+                    .size(14),
+                    container(text(fingerprint.as_str()).font(Font::MONOSPACE).size(13))
+                        .padding([10, 12])
+                        .width(Length::Fill)
+                        .style(style::terminal),
+                    ui::muted("Compare it with the key on the server before trusting it:\nssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub").size(12),
                 ]
-                .spacing(8),
-            ]
-            .spacing(12)
-            .into()
+                .spacing(12),
+                footer(vec![
+                    cancel("Cancel"),
+                    ui::labeled_filled(Icon::Check, "Trust and connect", style::primary, Some(Message::AcceptHostKey)).into(),
+                ]),
+                540.0,
+            )
         }
         Dialog::Secret {
             server,
@@ -155,9 +191,7 @@ pub fn view<'a>(app: &'a App, dialog: &'a Dialog) -> Element<'a, Message> {
             remember,
         } => {
             let what = kind.label();
-            let mut col =
-                column![text(format!("{what} for {}", app.server_name(*server))).size(20)]
-                    .spacing(12);
+            let mut body = column![].spacing(12);
             if *retry {
                 let hint = match kind {
                     SecretKind::SudoPassword => {
@@ -165,90 +199,114 @@ pub fn view<'a>(app: &'a App, dialog: &'a Dialog) -> Element<'a, Message> {
                     }
                     _ => "The server rejected the last one.",
                 };
-                col = col.push(text(hint).style(text::danger));
+                body = body.push(ui::banner(Icon::Alert, hint, |t: &Theme| t.palette().danger));
             }
-            col = col.push(
+            body = body.push(ui::field(
+                what,
                 text_input(what, input)
                     .secure(true)
+                    .padding([8, 10])
+                    .style(style::input)
                     .on_input(Message::SecretChanged)
                     .on_submit(Message::SubmitSecret),
-            );
-            col = col.push(if app.secrets.keyring_available() {
+            ));
+            body = body.push(if app.secrets.keyring_available() {
                 Element::from(
                     checkbox(*remember)
                         .label("Remember in the system keyring")
+                        .size(15)
+                        .text_size(13)
                         .on_toggle(Message::SecretRemember),
                 )
             } else {
-                text("No system keyring found: kept in memory until Patchbay is closed.")
-                    .size(12)
-                    .into()
+                ui::muted("No system keyring found: kept in memory until Patchbay is closed.").into()
             });
-            col.push(row![cancel(), button("Connect").on_press(Message::SubmitSecret)].spacing(8))
-                .into()
+            frame(
+                Icon::Lock,
+                format!("{what} for {}", app.server_name(*server)),
+                body,
+                footer(vec![
+                    cancel("Cancel"),
+                    ui::labeled_filled(Icon::Check, "Connect", style::primary, Some(Message::SubmitSecret)).into(),
+                ]),
+                480.0,
+            )
         }
         Dialog::History(list) => history(list),
         Dialog::Import(rows) => import(rows),
         Dialog::ServerForm(form) => super::forms::server(app, form),
         Dialog::CommandForm(form) => super::forms::command(form),
-    };
-    container(body)
-        .padding(20)
-        .max_width(640)
-        .width(Length::Shrink)
-        .style(container::rounded_box)
-        .into()
+        Dialog::Settings(form) => super::settings::view(app, form),
+    }
 }
 
 fn history(list: &[patchbay_core::history::JobSummary]) -> Element<'_, Message> {
     let mut rows = column![].spacing(4);
     if list.is_empty() {
-        rows = rows.push(text("No commands have been run yet."));
+        rows = rows
+            .push(container(ui::muted("No commands have been run yet.").size(13)).padding([24, 0]));
     }
     for job in list {
         let when = job
             .started_at
             .with_timezone(&chrono::Local)
-            .format("%Y-%m-%d %H:%M");
-        let result = if job.succeeded == job.servers {
-            text(format!("✔ {}/{}", job.succeeded, job.servers)).style(text::success)
+            .format("%a %d %b, %H:%M");
+        let ok = job.succeeded == job.servers;
+        let result = if ok {
+            ui::badge(
+                Some(Icon::Check),
+                format!("{}/{}", job.succeeded, job.servers),
+                |t: &Theme| t.palette().success,
+            )
         } else {
-            text(format!("✖ {}/{} ok", job.succeeded, job.servers)).style(text::danger)
+            ui::badge(
+                Some(Icon::Alert),
+                format!("{}/{} ok", job.succeeded, job.servers),
+                |t: &Theme| t.palette().danger,
+            )
         };
         rows = rows.push(
             button(
                 row![
-                    text(when.to_string()).width(Length::Fixed(140.0)),
-                    text(&job.command_name).width(Length::Fill),
+                    ui::status_dot(if ok {
+                        |t: &Theme| t.palette().success
+                    } else {
+                        |t: &Theme| t.palette().danger
+                    }),
+                    column![
+                        text(&job.command_name).size(14).font(BOLD),
+                        ui::muted(when.to_string())
+                    ]
+                    .spacing(1)
+                    .width(Length::Fill),
                     result,
                 ]
-                .spacing(8),
+                .spacing(12)
+                .align_y(Alignment::Center),
             )
-            .style(button::secondary)
+            .padding([8, 10])
+            .style(style::list_row(false))
             .width(Length::Fill)
             .on_press(Message::OpenHistory(job.path.clone())),
         );
     }
-    column![
-        text("History").size(20),
-        text("Click an entry to show its output.").size(12),
-        scrollable(rows).height(Length::Fixed(360.0)),
-        row![
-            iced::widget::space::horizontal(),
-            button("Close")
-                .style(button::secondary)
-                .on_press(Message::CloseDialog)
-        ],
-    ]
-    .spacing(12)
-    .width(Length::Fixed(600.0))
-    .into()
+    frame(
+        Icon::History,
+        "History",
+        column![
+            ui::muted("Click a run to show its output."),
+            ui::vscroll(rows).height(Length::Fixed(380.0)),
+        ]
+        .spacing(10),
+        footer(vec![cancel("Close")]),
+        620.0,
+    )
 }
 
 fn import(rows: &[ImportRow]) -> Element<'_, Message> {
-    let mut list = column![].spacing(6);
+    let mut list = column![].spacing(2);
     if rows.is_empty() {
-        list = list.push(text("No hosts found in ~/.ssh/config."));
+        list = list.push(container(ui::muted("No hosts found in ~/.ssh/config.")).padding([24, 0]));
     }
     for (i, r) in rows.iter().enumerate() {
         let h = &r.host;
@@ -259,39 +317,45 @@ fn import(rows: &[ImportRow]) -> Element<'_, Message> {
         if let Some(user) = &h.user {
             detail = format!("{user}@{detail}");
         }
+        let mut info = column![text(&h.alias).size(14).font(BOLD), ui::muted(detail)].spacing(1);
         if let Some(key) = &h.identity_file {
-            detail += &format!("  · key {key}");
+            info = info.push(ui::muted(format!("key {key}")).size(11));
         }
-        let mut info = column![text(&h.alias), text(detail).size(12)];
-        if let Some(why) = &r.blocked {
-            info = info.push(text(why).size(12).style(text::warning));
-        }
-        let mut check = checkbox(r.selected);
+        let mut line = row![].spacing(10).align_y(Alignment::Center);
+        let mut check = checkbox(r.selected).size(15);
         if r.blocked.is_none() {
             check = check.on_toggle(move |on| Message::ImportToggle(i, on));
         }
-        list = list.push(row![check, info].spacing(8));
+        line = line.push(check).push(info.width(Length::Fill));
+        if let Some(why) = &r.blocked {
+            line = line.push(ui::badge(None, why.as_str(), |t: &Theme| {
+                t.palette().warning
+            }));
+        }
+        list = list.push(container(line).padding([7, 10]));
     }
     let count = rows
         .iter()
         .filter(|r| r.selected && r.blocked.is_none())
         .count();
-    column![
-        text("Import from ~/.ssh/config").size(20),
-        text("Hosts with IdentityFile use that key, the others the SSH agent. Tags can be added afterwards.")
-            .size(12),
-        scrollable(list).height(Length::Fixed(320.0)),
-        row![
-            iced::widget::space::horizontal(),
-            button("Cancel")
-                .style(button::secondary)
-                .on_press(Message::CloseDialog),
-            button(text(format!("Import {count}")))
-                .on_press_maybe((count > 0).then_some(Message::ImportConfirm)),
+    frame(
+        Icon::Import,
+        "Import from ~/.ssh/config",
+        column![
+            ui::muted("Hosts with IdentityFile use that key, the others the SSH agent. Tags can be added afterwards."),
+            ui::vscroll(list).height(Length::Fixed(340.0)),
         ]
-        .spacing(8),
-    ]
-    .spacing(12)
-    .width(Length::Fixed(600.0))
-    .into()
+        .spacing(10),
+        footer(vec![
+            cancel("Cancel"),
+            ui::labeled_filled(
+                Icon::Import,
+                format!("Import {count}"),
+                style::primary,
+                (count > 0).then_some(Message::ImportConfirm),
+            )
+            .into(),
+        ]),
+        620.0,
+    )
 }

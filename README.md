@@ -5,7 +5,24 @@ Native desktop app for Linux, Windows and macOS, written in Rust ([iced](https:/
 
 ## Status
 
-Single-server runs, parallel broadcasts, in-app editing, keyring and sudo passwords, connection reuse, history, export and ~/.ssh/config import work (phase 5). See [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md).
+Single-server runs, parallel broadcasts, in-app editing, keyring and sudo passwords, connection reuse, history, export, ~/.ssh/config import and themes work (phase 5 + UI redesign). See [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md).
+
+## Themes
+
+Open **Settings** (sliders icon next to the logo, or `Ctrl+,`) to pick a theme, an accent
+colour and the interface size. Changes are previewed live and saved to the config file.
+
+- **System** (default) follows the OS light/dark setting with the Patchbay Light/Dark themes.
+- **Patchbay Light** / **Patchbay Dark**, plus iced's built-in themes (Dracula, Nord,
+  Solarized, Gruvbox, Catppuccin, Tokyo Night, Kanagawa, Moonfly, Nightfly, Oxocarbon, Ferra …).
+- The accent colour (buttons, selection, progress) can be overridden for any theme.
+
+```toml
+[appearance]
+theme = "system"      # or "patchbay-light", "patchbay-dark", "Tokyo Night", ...
+accent = "teal"       # optional: indigo, blue, teal, green, amber, orange, rose, violet
+scale = 1.0           # 0.9 compact, 1.0 normal, 1.15 large
+```
 
 ## Keyboard shortcuts
 
@@ -18,6 +35,7 @@ Single-server runs, parallel broadcasts, in-app editing, keyring and sudo passwo
 | `Ctrl+H` | History |
 | `Ctrl+Shift+C` | Copy output |
 | `Ctrl+E` | Export output |
+| `Ctrl+,` | Settings |
 | `Enter` | Confirm the open confirmation / import dialog |
 | `Esc` | Close dialog, or cancel the running command (asks first) |
 
@@ -38,4 +56,12 @@ To try it without real servers, start a throwaway local sshd with a demo config
 ```bash
 scripts/dev-sshd.sh
 PATCHBAY_CONFIG=target/dev-sshd/patchbay.toml cargo run -p patchbay
+```
+
+For UI work, the `screenshot` feature renders a scene to a PNG and exits
+(scenes: `main`, `run`, `terminal`, `confirm`, `settings`, `server`, `command`, `history`):
+
+```bash
+PATCHBAY_CONFIG=target/dev-sshd/patchbay.toml PATCHBAY_SCREENSHOT=shot.png \
+  PATCHBAY_SCENE=run PATCHBAY_THEME="Tokyo Night" cargo run -p patchbay --features screenshot
 ```

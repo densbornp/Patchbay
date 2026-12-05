@@ -260,6 +260,50 @@ pub fn split_tags(s: &str) -> Vec<String> {
     tags
 }
 
+/// Settings dialog. Appearance changes apply immediately (live preview) and are
+/// reverted on cancel; the rest is validated on save.
+pub struct SettingsForm {
+    pub original: patchbay_core::config::Appearance,
+    pub max_parallel: String,
+    pub connect_timeout: String,
+    pub command_timeout: String,
+    pub errors: Vec<String>,
+}
+
+impl SettingsForm {
+    pub fn new(config: &Config) -> Self {
+        Self {
+            original: config.appearance.clone(),
+            max_parallel: config.settings.max_parallel.to_string(),
+            connect_timeout: config.settings.connect_timeout_secs.to_string(),
+            command_timeout: config.settings.command_timeout_secs.to_string(),
+            errors: vec![],
+        }
+    }
+
+    pub fn to_settings(&self) -> Result<patchbay_core::config::Settings, Vec<String>> {
+        let mut errors = vec![];
+        let mut num = |v: &str, what: &str, max: u64| match v.trim().parse::<u64>() {
+            Ok(n) if (1..=max).contains(&n) => n,
+            _ => {
+                errors.push(format!("{what} must be a number from 1 to {max}."));
+                1
+            }
+        };
+        let max_parallel = num(&self.max_parallel, "Parallel connections", 256) as usize;
+        let connect_timeout_secs = num(&self.connect_timeout, "Connect timeout", 600);
+        let command_timeout_secs = num(&self.command_timeout, "Command timeout", 86_400);
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        Ok(patchbay_core::config::Settings {
+            max_parallel,
+            connect_timeout_secs,
+            command_timeout_secs,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

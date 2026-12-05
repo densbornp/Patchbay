@@ -10,9 +10,35 @@ pub struct Config {
     pub servers: Vec<Server>,
     #[serde(default, rename = "command")]
     pub commands: Vec<CommandTemplate>,
+    #[serde(default)]
+    pub appearance: Appearance,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// How the GUI looks. Interpreted by the app; stored here so it's saved with the config.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Appearance {
+    /// `system` (follow the OS light/dark mode), `patchbay-light`, `patchbay-dark`,
+    /// or the name of a built-in theme such as `Tokyo Night`.
+    pub theme: String,
+    /// Accent colour id (`indigo`, `teal`, ...); `None` = the theme's own.
+    pub accent: Option<String>,
+    /// Interface size factor (1.0 = normal).
+    pub scale: f32,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            theme: "system".into(),
+            accent: None,
+            scale: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     /// Max. number of servers a broadcast talks to at the same time.
     pub max_parallel: usize,

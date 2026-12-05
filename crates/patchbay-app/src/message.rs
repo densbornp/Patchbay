@@ -64,6 +64,29 @@ pub enum Message {
     ImportToggle(usize, bool),
     ImportConfirm,
     Shortcut(Shortcut),
+
+    // Look
+    Search(String),
+    SystemTheme(iced::theme::Mode),
+    OpenSettings,
+    Settings(SettingsMsg),
+
+    #[cfg(feature = "screenshot")]
+    DevScene,
+    #[cfg(feature = "screenshot")]
+    DevShot(iced::window::Screenshot),
+}
+
+#[derive(Debug, Clone)]
+pub enum SettingsMsg {
+    Theme(String),
+    Accent(Option<String>),
+    Scale(f32),
+    MaxParallel(String),
+    ConnectTimeout(String),
+    CommandTimeout(String),
+    Save,
+    Cancel,
 }
 
 #[derive(Debug, Clone)]

@@ -1,6 +1,11 @@
 mod app;
+#[cfg(feature = "screenshot")]
+mod dev;
 mod forms;
+mod icons;
 mod message;
+mod style;
+mod theme;
 mod views;
 
 fn main() -> iced::Result {
@@ -11,6 +16,12 @@ fn main() -> iced::Result {
     iced::application(app::App::new, app::App::update, app::App::view)
         .title("Patchbay")
         .subscription(app::App::subscription)
-        .window_size((1200.0, 760.0))
+        .theme(app::App::theme)
+        .scale_factor(app::App::scale_factor)
+        .window(iced::window::Settings {
+            size: iced::Size::new(1320.0, 820.0),
+            min_size: Some(iced::Size::new(1040.0, 600.0)),
+            ..Default::default()
+        })
         .run()
 }
