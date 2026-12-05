@@ -52,7 +52,9 @@ pub async fn run_job(
                     .send(ExecEvent::Finished {
                         job,
                         server,
-                        status: RunStatus::Failed(format!("internal error: {e}")),
+                        status: RunStatus::Failed {
+                            error: format!("internal error: {e}"),
+                        },
                         duration: Default::default(),
                     })
                     .await;

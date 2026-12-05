@@ -30,11 +30,14 @@ Patchbay/
 │   │   │   ├── lib.rs
 │   │   │   ├── error.rs          # Error / Result types
 │   │   │   ├── secrets.rs        # passwords: memory + OS keyring
+│   │   │   ├── history.rs        # past jobs as JSON, text export
 │   │   │   ├── config/
 │   │   │   │   ├── model.rs      # Config, Settings, Server, AuthMethod, CommandTemplate
-│   │   │   │   └── store.rs      # load/save TOML (atomic write)
+│   │   │   │   ├── ssh_config.rs # import hosts from ~/.ssh/config
+│   │   │   │   └── store.rs      # load/save TOML (atomic write, .bak)
 │   │   │   ├── ssh/
 │   │   │   │   ├── session.rs    # connect, exec (streams output), disconnect
+│   │   │   │   ├── pool.rs       # keeps connections open between commands
 │   │   │   │   ├── auth.rs       # agent / key file / password → credentials
 │   │   │   │   └── known_hosts.rs# host-key verification (TOFU, changed key = hard fail)
 │   │   │   └── exec/
@@ -149,11 +152,25 @@ and leaves the door open for a `patchbay` CLI later.
   form validation; stable ids + backup; ignored test for the real OS keyring
   (`cargo test -p patchbay-core -- --ignored keyring`).
 
-### Phase 5 – Polish
-- Keep sessions open in a connection pool (faster repeated commands), idle timeout.
-- Run history (last N jobs, output saved to the data dir), export output as text.
-- Optional: import hosts from `~/.ssh/config`.
-- Dark/light theme following the OS, keyboard shortcuts.
+### Phase 5 – Polish ✅
+- `ssh::SessionPool`: one connection per server is kept open and reused (5 min idle
+  timeout, checked every 30 s). Not reused if host/port/user/auth changed. If a pooled
+  connection turns out dead before the command starts, Patchbay reconnects once
+  automatically; nothing ran on the server in that case, so this is safe.
+- `history::HistoryStore`: every finished job (all servers, status, duration,
+  output) is saved as JSON in `~/.local/share/patchbay/history` (platform data dir;
+  next to the config with `PATCHBAY_CONFIG`). The newest 100 are kept. History dialog
+  opens past jobs read-only; "Re-run on unsuccessful" works from there too.
+- Output: "Copy" (current server, or whole job on the summary tab) and "Export…"
+  (plain-text report via the native save dialog, `rfd`).
+- Import from `~/.ssh/config`: concrete `Host` aliases with HostName (`%h`), User,
+  Port, IdentityFile, applying wildcard/negated blocks with ssh's first-value-wins
+  rule. Already added hosts and hosts that need `ProxyJump`/`ProxyCommand` are
+  shown but can't be ticked.
+- Theme follows the OS light/dark setting (iced default, incl. Linux portal).
+- Keyboard shortcuts (see README).
+- Tests: pool reuse / settings change / reconnect after dropped connection / idle
+  eviction, history save/list/prune/overwrite/text export, ssh_config parsing.
 
 ### Phase 6 – Packaging & release
 - GitHub Actions release workflow on tag:

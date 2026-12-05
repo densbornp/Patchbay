@@ -8,10 +8,23 @@ use crate::message::Message;
 
 /// Right pane: summary + per-server output of the current job.
 pub fn view(app: &App) -> Element<'_, Message> {
-    let mut pane = column![text("Output").size(20)].spacing(6);
+    let has_job = app.job.is_some();
+    let mut title = row![text("Output").size(20).width(Length::Fill)]
+        .spacing(6)
+        .align_y(iced::Alignment::Center);
+    if has_job {
+        title = title
+            .push(small_button("Copy", Message::CopyOutput))
+            .push(small_button("Export…", Message::ExportOutput));
+    }
+    title = title.push(small_button("History", Message::ShowHistory));
+    let mut pane = column![title].spacing(6);
 
     if let Some(err) = &app.error {
         pane = pane.push(text(err).style(text::danger));
+    }
+    if let Some(notice) = &app.notice {
+        pane = pane.push(text(notice).style(text::success));
     }
 
     let Some(job) = &app.job else {
@@ -21,11 +34,17 @@ pub fn view(app: &App) -> Element<'_, Message> {
         return pane.width(Length::FillPortion(5)).into();
     };
 
-    let command = app.command(job.command).map_or("?", |c| c.name.as_str());
-    pane = pane.push(header(job, command));
-    pane = pane.push(tabs(app, job));
+    if job.from_history {
+        let when = job
+            .started_at
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S");
+        pane = pane.push(text(format!("From history · run at {when}")).size(12));
+    }
+    pane = pane.push(header(job, &job.command_name));
+    pane = pane.push(tabs(job));
     pane = pane.push(match job.tab {
-        Tab::Summary => summary(app, job),
+        Tab::Summary => summary(job),
         Tab::Server(id) => match job.runs.get(&id) {
             Some(run) => server_output(run),
             None => text("").into(),
@@ -78,7 +97,7 @@ fn header<'a>(job: &'a JobView, command: &'a str) -> Element<'a, Message> {
         .into()
 }
 
-fn tabs<'a>(app: &'a App, job: &'a JobView) -> Element<'a, Message> {
+fn tabs(job: &JobView) -> Element<'_, Message> {
     let tab = |label: String, t: Tab| {
         button(text(label).size(13))
             .style(if job.tab == t {
@@ -94,10 +113,7 @@ fn tabs<'a>(app: &'a App, job: &'a JobView) -> Element<'a, Message> {
     }
     for &id in &job.servers {
         let icon = icon(&job.runs[&id].phase);
-        bar = bar.push(tab(
-            format!("{icon} {}", app.server_name(id)),
-            Tab::Server(id),
-        ));
+        bar = bar.push(tab(format!("{icon} {}", job.label(id)), Tab::Server(id)));
     }
     scrollable(bar)
         .direction(scrollable::Direction::Horizontal(
@@ -113,8 +129,8 @@ fn icon(phase: &RunPhase) -> &'static str {
         RunPhase::Done(RunStatus::Success, _) => "✔",
         RunPhase::Done(
             RunStatus::HostKeyUnknown { .. }
-            | RunStatus::NeedsSecret(_)
-            | RunStatus::SecretRejected(_)
+            | RunStatus::NeedsSecret { kind: _ }
+            | RunStatus::SecretRejected { kind: _ }
             | RunStatus::Cancelled,
             _,
         ) => "⚠",
@@ -122,7 +138,7 @@ fn icon(phase: &RunPhase) -> &'static str {
     }
 }
 
-fn summary<'a>(app: &'a App, job: &'a JobView) -> Element<'a, Message> {
+fn summary(job: &JobView) -> Element<'_, Message> {
     let mut rows = column![].spacing(4);
     for &id in &job.servers {
         let run = &job.runs[&id];
@@ -132,7 +148,7 @@ fn summary<'a>(app: &'a App, job: &'a JobView) -> Element<'a, Message> {
         };
         rows = rows.push(
             row![
-                button(text(app.server_name(id)))
+                button(text(job.label(id)))
                     .style(button::text)
                     .on_press(Message::ShowTab(Tab::Server(id)))
                     .width(Length::FillPortion(2)),
@@ -157,10 +173,10 @@ fn status_text(phase: &RunPhase) -> Text<'_> {
             let took = format!("{:.1}s", took.as_secs_f32());
             match status {
                 RunStatus::Success => text(format!("✔ exit 0 · {took}")).style(text::success),
-                RunStatus::ExitCode(n) => text(format!("✖ exit {n}")).style(text::danger),
+                RunStatus::ExitCode { code: n } => text(format!("✖ exit {n}")).style(text::danger),
                 RunStatus::TimedOut => text("✖ timed out").style(text::danger),
                 RunStatus::Cancelled => text("cancelled"),
-                RunStatus::Failed(e) | RunStatus::AuthFailed(e) => {
+                RunStatus::Failed { error: e } | RunStatus::AuthFailed { error: e } => {
                     text(format!("✖ {e}")).style(text::danger)
                 }
                 RunStatus::HostKeyChanged { fingerprint } => text(format!(
@@ -170,8 +186,8 @@ fn status_text(phase: &RunPhase) -> Text<'_> {
                 ))
                 .style(text::danger),
                 RunStatus::HostKeyUnknown { .. } => text("⚠ host key not trusted"),
-                RunStatus::NeedsSecret(kind) => text(format!("⚠ {} needed", kind.label())),
-                RunStatus::SecretRejected(kind) => {
+                RunStatus::NeedsSecret { kind } => text(format!("⚠ {} needed", kind.label())),
+                RunStatus::SecretRejected { kind } => {
                     text(format!("⚠ {} was rejected", kind.label())).style(text::danger)
                 }
             }
@@ -200,4 +216,11 @@ fn server_output(run: &ServerRun) -> Element<'_, Message> {
     ]
     .spacing(6)
     .into()
+}
+
+fn small_button(label: &str, message: Message) -> iced::widget::Button<'_, Message> {
+    button(text(label).size(13))
+        .style(button::secondary)
+        .padding([3, 10])
+        .on_press(message)
 }

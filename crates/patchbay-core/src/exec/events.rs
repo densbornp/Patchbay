@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::SecretKind;
@@ -36,13 +37,20 @@ pub enum ExecEvent {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub enum RunStatus {
     Success,
-    ExitCode(u32),
-    Failed(String),
+    ExitCode {
+        code: u32,
+    },
+    Failed {
+        error: String,
+    },
     /// Server rejected the login (e.g. agent keys not authorized).
-    AuthFailed(String),
+    AuthFailed {
+        error: String,
+    },
     Cancelled,
     TimedOut,
     /// The user must accept the server's host key, then the run can be retried.
@@ -55,7 +63,11 @@ pub enum RunStatus {
         fingerprint: String,
     },
     /// A password / passphrase is needed, then the run can be retried.
-    NeedsSecret(SecretKind),
+    NeedsSecret {
+        kind: SecretKind,
+    },
     /// The stored secret was wrong (and has been forgotten); ask again and retry.
-    SecretRejected(SecretKind),
+    SecretRejected {
+        kind: SecretKind,
+    },
 }

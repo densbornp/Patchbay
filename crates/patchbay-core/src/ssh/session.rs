@@ -13,7 +13,8 @@ use crate::config::Server;
 use crate::{Error, Result};
 
 /// A line of remote output.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OutputLine {
     Stdout(String),
     Stderr(String),
@@ -123,13 +124,24 @@ impl Session {
         Ok(Self { handle })
     }
 
-    /// Runs `command` in a new channel and sends every output line to `out`
-    /// as it arrives. `stdin` (e.g. a sudo password) is written first, then stdin
-    /// is closed, so commands that wait for more input fail fast instead of hanging.
+    /// Starts `command` in a new channel. `stdin` (e.g. a sudo password) is written
+    /// first, then stdin is closed, so commands that wait for more input fail fast
+    /// instead of hanging.
     ///
-    /// When `cancel` fires or `timeout` elapses, the remote process gets `SIGTERM`
-    /// and [`TERM_GRACE`] to exit (its last output is still collected), then the
-    /// channel is closed.
+    /// Fails with [`Error::ConnectionLost`] if the connection is gone – nothing has
+    /// run on the server then, so the caller may safely reconnect and try again.
+    pub async fn start(&self, command: &str, stdin: Option<&[u8]>) -> Result<Running> {
+        let lost = |e: russh::Error| Error::ConnectionLost(e.to_string());
+        let channel = self.handle.channel_open_session().await.map_err(lost)?;
+        channel.exec(true, command).await.map_err(lost)?;
+        if let Some(data) = stdin {
+            channel.data_bytes(data.to_vec()).await?;
+        }
+        channel.eof().await?;
+        Ok(Running { channel })
+    }
+
+    /// [`start`](Self::start) + [`Running::collect`].
     pub async fn exec(
         &self,
         command: &str,
@@ -138,13 +150,54 @@ impl Session {
         cancel: &CancellationToken,
         timeout: Duration,
     ) -> Result<(ExitStatus, Option<Interrupt>)> {
-        let mut channel = self.handle.channel_open_session().await?;
-        channel.exec(true, command).await?;
-        if let Some(data) = stdin {
-            channel.data_bytes(data.to_vec()).await?;
-        }
-        channel.eof().await?;
+        Ok(self
+            .start(command, stdin)
+            .await?
+            .collect(out, cancel, timeout)
+            .await)
+    }
 
+    pub fn is_closed(&self) -> bool {
+        self.handle.is_closed()
+    }
+
+    /// Runs a short helper command (e.g. a sudo check), discarding its output.
+    pub async fn exec_quiet(&self, command: &str, stdin: Option<&[u8]>) -> Result<ExitStatus> {
+        let (tx, mut rx) = mpsc::channel(16);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let never = CancellationToken::new();
+        let (status, _) = self
+            .exec(command, stdin, tx, &never, Duration::from_secs(30))
+            .await?;
+        let _ = drain.await;
+        Ok(status)
+    }
+
+    pub async fn disconnect(&self) -> Result<()> {
+        self.handle
+            .disconnect(Disconnect::ByApplication, "", "en")
+            .await?;
+        Ok(())
+    }
+}
+
+/// A command running on the server.
+pub struct Running {
+    channel: russh::Channel<client::Msg>,
+}
+
+impl Running {
+    /// Sends every output line to `out` as it arrives and returns how the command
+    /// ended. When `cancel` fires or `timeout` elapses, the remote process gets
+    /// `SIGTERM` and [`TERM_GRACE`] to exit (its last output is still collected),
+    /// then the channel is closed.
+    pub async fn collect(
+        mut self,
+        out: mpsc::Sender<OutputLine>,
+        cancel: &CancellationToken,
+        timeout: Duration,
+    ) -> (ExitStatus, Option<Interrupt>) {
+        let channel = &mut self.channel;
         let mut stdout = LineBuffer::default();
         let mut stderr = LineBuffer::default();
         let mut status = ExitStatus::Unknown;
@@ -200,26 +253,7 @@ impl Session {
         if let Some(line) = stderr.finish() {
             let _ = out.send(OutputLine::Stderr(line)).await;
         }
-        Ok((status, interrupt))
-    }
-
-    /// Runs a short helper command (e.g. a sudo check), discarding its output.
-    pub async fn exec_quiet(&self, command: &str, stdin: Option<&[u8]>) -> Result<ExitStatus> {
-        let (tx, mut rx) = mpsc::channel(16);
-        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-        let never = CancellationToken::new();
-        let (status, _) = self
-            .exec(command, stdin, tx, &never, Duration::from_secs(30))
-            .await?;
-        let _ = drain.await;
-        Ok(status)
-    }
-
-    pub async fn disconnect(self) -> Result<()> {
-        self.handle
-            .disconnect(Disconnect::ByApplication, "", "en")
-            .await?;
-        Ok(())
+        (status, interrupt)
     }
 }
 

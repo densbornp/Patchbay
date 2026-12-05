@@ -7,7 +7,9 @@ use tokio_util::sync::CancellationToken;
 use super::command::{Plan, SUDO_NOPASSWD_CHECK, SUDO_PASSWORD_CHECK, plan};
 use super::{ExecEvent, JobId, RunStatus};
 use crate::config::{AuthMethod, CommandTemplate, Server, Settings};
-use crate::ssh::{ConnectOptions, ExitStatus, Interrupt, KnownHosts, OutputLine, Session};
+use crate::ssh::{
+    ConnectOptions, ExitStatus, Interrupt, KnownHosts, OutputLine, Session, SessionPool,
+};
 use crate::{Error, SecretKind, SecretStore};
 
 /// Everything needed to run one command on one server.
@@ -19,6 +21,7 @@ pub struct RunRequest {
     pub settings: Settings,
     pub known_hosts: KnownHosts,
     pub secrets: Arc<SecretStore>,
+    pub pool: Arc<SessionPool>,
 }
 
 /// Connects, runs the command and reports every step as an [`ExecEvent`].
@@ -107,7 +110,7 @@ async fn connect(
         Err(Error::Auth { .. }) if used_secret => {
             let kind = kind.expect("secret implies kind");
             forget_secret(secrets, server.id, kind).await;
-            Err(RunStatus::SecretRejected(kind))
+            Err(RunStatus::SecretRejected { kind })
         }
         Err(e) => Err(connect_error(e)),
     }
@@ -122,35 +125,78 @@ async fn run(
     if cancel.is_cancelled() {
         return RunStatus::Cancelled;
     }
-    let _ = events.send(ExecEvent::Connecting { job, server }).await;
+    // A pooled connection may have died since its last use (server rebooted, network
+    // change). Nothing has run then, so reconnect once and try again.
+    for attempt in 0..2 {
+        let connect = || async {
+            let _ = events.send(ExecEvent::Connecting { job, server }).await;
+            connect(
+                &req.server,
+                &req.settings,
+                req.known_hosts.clone(),
+                &req.secrets,
+            )
+            .await
+        };
+        let (session, reused) = tokio::select! {
+            r = req.pool.get(&req.server, connect) => match r {
+                Ok(s) => s,
+                Err(status) => return status,
+            },
+            _ = cancel.cancelled() => return RunStatus::Cancelled,
+        };
 
-    let session = tokio::select! {
-        r = connect(&req.server, &req.settings, req.known_hosts.clone(), &req.secrets) => match r {
-            Ok(s) => s,
-            Err(status) => return status,
-        },
-        _ = cancel.cancelled() => return RunStatus::Cancelled,
-    };
+        // The sudo checks are short and can simply be abandoned on cancel; the command
+        // itself handles cancel by sending SIGTERM (see `Running::collect`).
+        let prepared = tokio::select! {
+            p = prepare(&session, &req) => p,
+            _ = cancel.cancelled() => Err(Outcome::Done(RunStatus::Cancelled)),
+        };
+        let outcome = match prepared {
+            Ok((command, stdin)) => execute(&session, &req, &command, stdin, events, cancel).await,
+            Err(outcome) => outcome,
+        };
+        match outcome {
+            Outcome::Lost(reason) => {
+                req.pool.invalidate(server).await;
+                if !(reused && attempt == 0) {
+                    return RunStatus::Failed {
+                        error: format!("connection lost: {reason}"),
+                    };
+                }
+                tracing::info!(%server, %reason, "pooled connection was dead, reconnecting");
+            }
+            Outcome::Done(status) => {
+                req.pool.release(server).await;
+                return status;
+            }
+        }
+    }
+    unreachable!("second attempt always returns")
+}
 
-    // The sudo checks are short and can simply be abandoned on cancel; the command
-    // itself handles cancel by sending SIGTERM (see `Session::exec`).
-    let prepared = tokio::select! {
-        p = prepare(&session, &req) => p,
-        _ = cancel.cancelled() => Err(RunStatus::Cancelled),
-    };
-    let status = match prepared {
-        Ok((command, stdin)) => execute(&session, &req, &command, stdin, events, cancel).await,
-        Err(status) => status,
-    };
-    let _ = session.disconnect().await;
-    status
+enum Outcome {
+    Done(RunStatus),
+    /// The connection died before the command started.
+    Lost(String),
+}
+
+impl From<Error> for Outcome {
+    fn from(e: Error) -> Self {
+        match e {
+            Error::ConnectionLost(reason) => Outcome::Lost(reason),
+            other => Outcome::Done(RunStatus::Failed {
+                error: other.to_string(),
+            }),
+        }
+    }
 }
 
 /// Decides the exact command line (and stdin) to run, checking sudo first if needed.
 async fn prepare(
     session: &Session,
     req: &RunRequest,
-) -> Result<(String, Option<Vec<u8>>), RunStatus> {
+) -> Result<(String, Option<Vec<u8>>), Outcome> {
     let server = req.server.id;
     Ok(match plan(&req.command) {
         Plan::Plain(cmd) => (cmd, None),
@@ -158,20 +204,20 @@ async fn prepare(
             no_password,
             with_password,
         } => match session.exec_quiet(SUDO_NOPASSWD_CHECK, None).await {
-            Err(e) => return Err(RunStatus::Failed(e.to_string())),
+            Err(e) => return Err(e.into()),
             Ok(ExitStatus::Code(0)) => (no_password, None),
             Ok(_) => {
                 let kind = SecretKind::SudoPassword;
                 let Some(password) = get_secret(&req.secrets, server, kind).await else {
-                    return Err(RunStatus::NeedsSecret(kind));
+                    return Err(Outcome::Done(RunStatus::NeedsSecret { kind }));
                 };
                 let stdin = format!("{password}\n").into_bytes();
                 match session.exec_quiet(SUDO_PASSWORD_CHECK, Some(&stdin)).await {
-                    Err(e) => return Err(RunStatus::Failed(e.to_string())),
+                    Err(e) => return Err(e.into()),
                     Ok(ExitStatus::Code(0)) => (with_password, Some(stdin)),
                     Ok(_) => {
                         forget_secret(&req.secrets, server, kind).await;
-                        return Err(RunStatus::SecretRejected(kind));
+                        return Err(Outcome::Done(RunStatus::SecretRejected { kind }));
                     }
                 }
             }
@@ -186,8 +232,12 @@ async fn execute(
     stdin: Option<Vec<u8>>,
     events: &mpsc::Sender<ExecEvent>,
     cancel: &CancellationToken,
-) -> RunStatus {
+) -> Outcome {
     let (job, server) = (req.job, req.server.id);
+    let running = match session.start(command, stdin.as_deref()).await {
+        Ok(r) => r,
+        Err(e) => return e.into(),
+    };
     let _ = events.send(ExecEvent::Started { job, server }).await;
 
     let (tx, mut rx) = mpsc::channel::<OutputLine>(256);
@@ -205,22 +255,21 @@ async fn execute(
             .timeout_secs
             .unwrap_or(req.settings.command_timeout_secs),
     );
-    let result = session
-        .exec(command, stdin.as_deref(), tx, cancel, timeout)
-        .await;
+    let result = running.collect(tx, cancel, timeout).await;
     let _ = forward.await;
 
-    match result {
-        Err(e) => RunStatus::Failed(e.to_string()),
-        Ok((_, Some(Interrupt::Cancelled))) => RunStatus::Cancelled,
-        Ok((_, Some(Interrupt::TimedOut))) => RunStatus::TimedOut,
-        Ok((ExitStatus::Code(0), None)) => RunStatus::Success,
-        Ok((ExitStatus::Code(n), None)) => RunStatus::ExitCode(n),
-        Ok((ExitStatus::Signal(s), None)) => RunStatus::Failed(format!("killed by signal {s}")),
-        Ok((ExitStatus::Unknown, None)) => {
-            RunStatus::Failed("connection closed without exit status".into())
-        }
-    }
+    Outcome::Done(match result {
+        (_, Some(Interrupt::Cancelled)) => RunStatus::Cancelled,
+        (_, Some(Interrupt::TimedOut)) => RunStatus::TimedOut,
+        (ExitStatus::Code(0), None) => RunStatus::Success,
+        (ExitStatus::Code(n), None) => RunStatus::ExitCode { code: n },
+        (ExitStatus::Signal(s), None) => RunStatus::Failed {
+            error: format!("killed by signal {s}"),
+        },
+        (ExitStatus::Unknown, None) => RunStatus::Failed {
+            error: "connection closed without exit status".into(),
+        },
+    })
 }
 
 fn connect_error(e: Error) -> RunStatus {
@@ -229,8 +278,10 @@ fn connect_error(e: Error) -> RunStatus {
             fingerprint, key, ..
         } => RunStatus::HostKeyUnknown { fingerprint, key },
         Error::HostKeyChanged { fingerprint, .. } => RunStatus::HostKeyChanged { fingerprint },
-        Error::SecretRequired { kind } => RunStatus::NeedsSecret(kind),
-        Error::Auth { reason, .. } => RunStatus::AuthFailed(reason),
-        other => RunStatus::Failed(other.to_string()),
+        Error::SecretRequired { kind } => RunStatus::NeedsSecret { kind },
+        Error::Auth { reason, .. } => RunStatus::AuthFailed { error: reason },
+        other => RunStatus::Failed {
+            error: other.to_string(),
+        },
     }
 }

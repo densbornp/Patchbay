@@ -5,7 +5,21 @@ Native desktop app for Linux, Windows and macOS, written in Rust ([iced](https:/
 
 ## Status
 
-Single-server runs, parallel broadcasts, in-app server/command editing, keyring and sudo passwords work (phase 4). See [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md).
+Single-server runs, parallel broadcasts, in-app editing, keyring and sudo passwords, connection reuse, history, export and ~/.ssh/config import work (phase 5). See [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md).
+
+## Keyboard shortcuts
+
+`Ctrl` is `Cmd` on macOS.
+
+| Keys | Action |
+|---|---|
+| `Ctrl+A` / `Ctrl+Shift+A` | Select all servers / none |
+| `Ctrl+N` / `Ctrl+Shift+N` | Add server / add command |
+| `Ctrl+H` | History |
+| `Ctrl+Shift+C` | Copy output |
+| `Ctrl+E` | Export output |
+| `Enter` | Confirm the open confirmation / import dialog |
+| `Esc` | Close dialog, or cancel the running command (asks first) |
 
 ## Development
 

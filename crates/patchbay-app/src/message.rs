@@ -4,7 +4,12 @@ use patchbay_core::config::Config;
 use patchbay_core::exec::{ExecEvent, RunStatus};
 use uuid::Uuid;
 
-use crate::app::Tab;
+use std::path::PathBuf;
+
+use patchbay_core::config::ssh_config::SshHost;
+use patchbay_core::history::{JobRecord, JobSummary};
+
+use crate::app::{Shortcut, Tab};
 use crate::forms::AuthKind;
 
 #[derive(Debug, Clone)]
@@ -43,6 +48,22 @@ pub enum Message {
     EditCommand(Option<Uuid>),
     ServerForm(ServerFormMsg),
     CommandForm(CommandFormMsg),
+
+    // Connections, history, export, import
+    PoolTick,
+    HistorySaved(Result<(), String>),
+    ShowHistory,
+    HistoryLoaded(Result<Vec<JobSummary>, String>),
+    OpenHistory(PathBuf),
+    HistoryOpened(Result<JobRecord, String>),
+    CopyOutput,
+    ExportOutput,
+    Exported(Result<Option<PathBuf>, String>),
+    ImportSshConfig,
+    SshConfigLoaded(Result<Vec<SshHost>, String>),
+    ImportToggle(usize, bool),
+    ImportConfirm,
+    Shortcut(Shortcut),
 }
 
 #[derive(Debug, Clone)]

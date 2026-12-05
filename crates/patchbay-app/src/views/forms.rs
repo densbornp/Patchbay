@@ -160,13 +160,13 @@ fn test_result(state: &TestState) -> Element<'_, Message> {
             ))
             .style(text::danger)
             .into(),
-            RunStatus::NeedsSecret(kind) => {
+            RunStatus::NeedsSecret { kind } => {
                 text(format!("⚠ {} needed – enter it above.", kind.label())).into()
             }
-            RunStatus::SecretRejected(kind) => text(format!("✖ {} was rejected.", kind.label()))
+            RunStatus::SecretRejected { kind } => text(format!("✖ {} was rejected.", kind.label()))
                 .style(text::danger)
                 .into(),
-            RunStatus::Failed(e) | RunStatus::AuthFailed(e) => {
+            RunStatus::Failed { error: e } | RunStatus::AuthFailed { error: e } => {
                 text(format!("✖ {e}")).style(text::danger).into()
             }
             other => text(format!("{other:?}")).into(),

@@ -2,13 +2,16 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use iced::widget::row;
 use iced::{Element, Task};
-use patchbay_core::config::{CommandTemplate, Config, ConfigStore, Server};
+use patchbay_core::config::ssh_config::{self, SshHost};
+use patchbay_core::config::{AuthMethod, CommandTemplate, Config, ConfigStore, Server};
 use patchbay_core::exec::{
     ExecEvent, JobId, RunRequest, RunStatus, run_job, run_on_server, test_connection,
 };
-use patchbay_core::ssh::{KnownHosts, OutputLine};
+use patchbay_core::history::{self, HistoryStore, JobRecord, JobSummary, ServerRecord};
+use patchbay_core::ssh::{KnownHosts, OutputLine, SessionPool};
 use patchbay_core::{SecretKind, SecretStore};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -31,6 +34,11 @@ pub struct App {
     pub known_hosts: Option<KnownHosts>,
     /// Passwords / passphrases: memory + OS keyring.
     pub secrets: Arc<SecretStore>,
+    /// Open SSH connections, reused between commands.
+    pub pool: Arc<SessionPool>,
+    pub history: Option<HistoryStore>,
+    /// Short success message (e.g. "Exported to …").
+    pub notice: Option<String>,
     pub job: Option<JobView>,
     pub dialog: Option<Dialog>,
     /// Host-key / password prompts raised by a running job, shown one after another.
@@ -40,12 +48,21 @@ pub struct App {
 /// The job shown in the output pane: one command on one or more servers.
 pub struct JobView {
     pub id: JobId,
+    pub started_at: DateTime<Utc>,
     pub command: Uuid,
+    /// Snapshot of the command, so the view stays right if it is edited or deleted.
+    pub command_name: String,
+    pub script: String,
+    pub sudo: bool,
     /// Servers in display order.
     pub servers: Vec<Uuid>,
+    /// Name and host of each server at the time the job ran.
+    pub labels: HashMap<Uuid, (String, String)>,
     pub runs: HashMap<Uuid, ServerRun>,
     pub tab: Tab,
     pub cancel: CancellationToken,
+    /// Loaded from history: nothing runs, nothing is saved again.
+    pub from_history: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +94,93 @@ impl RunPhase {
 }
 
 impl JobView {
+    pub fn label(&self, server: Uuid) -> &str {
+        self.labels
+            .get(&server)
+            .map_or("?", |(name, _)| name.as_str())
+    }
+
+    pub fn to_record(&self) -> JobRecord {
+        JobRecord {
+            id: self.id,
+            started_at: self.started_at,
+            command_id: self.command,
+            command_name: self.command_name.clone(),
+            script: self.script.clone(),
+            sudo: self.sudo,
+            servers: self
+                .servers
+                .iter()
+                .map(|id| {
+                    let run = &self.runs[id];
+                    let (name, host) = self.labels.get(id).cloned().unwrap_or_default();
+                    let (status, duration) = match &run.phase {
+                        RunPhase::Done(s, d) => (Some(s.clone()), *d),
+                        _ => (None, Duration::ZERO),
+                    };
+                    ServerRecord {
+                        id: *id,
+                        name,
+                        host,
+                        status,
+                        duration,
+                        dropped: run.dropped,
+                        output: run.lines.clone(),
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    pub fn from_record(r: JobRecord) -> Self {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let servers: Vec<Uuid> = r.servers.iter().map(|s| s.id).collect();
+        Self {
+            id: r.id,
+            started_at: r.started_at,
+            command: r.command_id,
+            command_name: r.command_name,
+            script: r.script,
+            sudo: r.sudo,
+            tab: match servers.as_slice() {
+                [one] => Tab::Server(*one),
+                _ => Tab::Summary,
+            },
+            labels: r
+                .servers
+                .iter()
+                .map(|s| (s.id, (s.name.clone(), s.host.clone())))
+                .collect(),
+            runs: r
+                .servers
+                .into_iter()
+                .map(|s| {
+                    let phase = match s.status {
+                        Some(st) => RunPhase::Done(st, s.duration),
+                        None => RunPhase::Done(
+                            RunStatus::Failed {
+                                error: "did not finish".into(),
+                            },
+                            s.duration,
+                        ),
+                    };
+                    (
+                        s.id,
+                        ServerRun {
+                            phase,
+                            lines: s.output,
+                            dropped: s.dropped,
+                        },
+                    )
+                })
+                .collect(),
+            servers,
+            cancel,
+            from_history: true,
+        }
+    }
+
     pub fn is_active(&self) -> bool {
         self.runs.values().any(|r| !r.phase.is_done())
     }
@@ -119,6 +223,16 @@ pub enum Dialog {
     },
     ServerForm(Box<ServerForm>),
     CommandForm(Box<CommandForm>),
+    History(Vec<JobSummary>),
+    Import(Vec<ImportRow>),
+}
+
+/// A host from ~/.ssh/config in the import dialog.
+pub struct ImportRow {
+    pub host: SshHost,
+    pub selected: bool,
+    /// Why it can't be imported (already added, needs a jump host).
+    pub blocked: Option<String>,
 }
 
 impl App {
@@ -133,6 +247,10 @@ impl App {
         };
         app.known_hosts = Some(KnownHosts::next_to(store.path()));
         app.store = Some(store.clone());
+        match HistoryStore::default_location(store.path()) {
+            Ok(h) => app.history = Some(h),
+            Err(e) => tracing::warn!(error = %e, "no history location"),
+        }
         let load = Task::perform(
             async move { store.load().await.map_err(|e| e.to_string()) },
             Message::ConfigLoaded,
@@ -224,6 +342,141 @@ impl App {
                 self.dialog = Some(Dialog::CommandForm(Box::new(form)));
             }
             Message::ServerForm(msg) => return self.on_server_form(msg),
+            Message::PoolTick => {
+                let evicted = self.pool.evict_idle();
+                if evicted > 0 {
+                    tracing::debug!(evicted, "closed idle connections");
+                }
+            }
+            Message::HistorySaved(Err(e)) => {
+                tracing::warn!(error = %e, "could not save history");
+            }
+            Message::HistorySaved(Ok(())) => {}
+            Message::ShowHistory => {
+                let Some(history) = self.history.clone() else {
+                    return Task::none();
+                };
+                return Task::perform(
+                    async move { history.list().await.map_err(|e| e.to_string()) },
+                    Message::HistoryLoaded,
+                );
+            }
+            Message::HistoryLoaded(Ok(list)) => self.dialog = Some(Dialog::History(list)),
+            Message::HistoryLoaded(Err(e)) => self.error = Some(format!("History: {e}")),
+            Message::OpenHistory(path) => {
+                self.dialog = None;
+                return Task::perform(
+                    async move { history::load(&path).await.map_err(|e| e.to_string()) },
+                    Message::HistoryOpened,
+                );
+            }
+            Message::HistoryOpened(Ok(record)) => {
+                if self.is_busy() {
+                    self.error = Some("Wait until the running command has finished.".into());
+                } else {
+                    self.notice = None;
+                    self.job = Some(JobView::from_record(record));
+                }
+            }
+            Message::HistoryOpened(Err(e)) => self.error = Some(format!("History: {e}")),
+            Message::CopyOutput => {
+                if let Some(text) = self.output_text() {
+                    self.notice = Some("Output copied to the clipboard.".into());
+                    return iced::clipboard::write(text);
+                }
+            }
+            Message::ExportOutput => {
+                let Some(job) = &self.job else {
+                    return Task::none();
+                };
+                let text = job.to_record().to_text();
+                let name = format!(
+                    "patchbay-{}-{}.txt",
+                    job.started_at
+                        .with_timezone(&chrono::Local)
+                        .format("%Y%m%d-%H%M%S"),
+                    slug(&job.command_name)
+                );
+                return Task::perform(
+                    async move {
+                        let Some(file) = rfd::AsyncFileDialog::new()
+                            .set_file_name(name)
+                            .add_filter("Text", &["txt"])
+                            .save_file()
+                            .await
+                        else {
+                            return Ok(None);
+                        };
+                        let path = file.path().to_path_buf();
+                        tokio::fs::write(&path, text)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(Some(path))
+                    },
+                    Message::Exported,
+                );
+            }
+            Message::Exported(Ok(Some(path))) => {
+                self.notice = Some(format!("Exported to {}", path.display()));
+            }
+            Message::Exported(Ok(None)) => {}
+            Message::Exported(Err(e)) => self.error = Some(format!("Export failed: {e}")),
+            Message::ImportSshConfig => {
+                let Some(path) =
+                    directories::BaseDirs::new().map(|d| d.home_dir().join(".ssh").join("config"))
+                else {
+                    return Task::none();
+                };
+                return Task::perform(
+                    async move {
+                        ssh_config::read(&path)
+                            .await
+                            .map_err(|e| format!("{}: {e}", path.display()))
+                    },
+                    Message::SshConfigLoaded,
+                );
+            }
+            Message::SshConfigLoaded(Ok(hosts)) => {
+                let rows = hosts.into_iter().map(|h| self.import_row(h)).collect();
+                self.dialog = Some(Dialog::Import(rows));
+            }
+            Message::SshConfigLoaded(Err(e)) => self.error = Some(format!("Import: {e}")),
+            Message::ImportToggle(i, on) => {
+                if let Some(Dialog::Import(rows)) = &mut self.dialog
+                    && let Some(row) = rows.get_mut(i)
+                    && row.blocked.is_none()
+                {
+                    row.selected = on;
+                }
+            }
+            Message::ImportConfirm => {
+                if let Some(Dialog::Import(rows)) = self.dialog.take() {
+                    let user = default_user();
+                    for row in rows
+                        .into_iter()
+                        .filter(|r| r.selected && r.blocked.is_none())
+                    {
+                        let h = row.host;
+                        self.config.servers.push(Server {
+                            id: Uuid::new_v4(),
+                            name: h.alias,
+                            host: h.hostname,
+                            port: h.port.unwrap_or(22),
+                            user: h.user.unwrap_or_else(|| user.clone()),
+                            auth: match h.identity_file {
+                                Some(path) => AuthMethod::KeyFile { path },
+                                None => AuthMethod::Agent,
+                            },
+                            tags: vec![],
+                        });
+                    }
+                    if self.focused.is_none() {
+                        self.focused = self.config.servers.first().map(|s| s.id);
+                    }
+                    return Task::batch([self.save_config(), self.next_prompt()]);
+                }
+            }
+            Message::Shortcut(shortcut) => return self.on_shortcut(shortcut),
             Message::CommandForm(msg) => return self.on_command_form(msg),
             Message::ServerFocused(id) => self.focused = Some(id),
             Message::ServerToggled(id, on) => {
@@ -272,8 +525,15 @@ impl App {
                 if let Some(job) = &self.job
                     && !job.is_active()
                 {
-                    let (command, servers) = (job.command, job.unsuccessful());
-                    if !servers.is_empty() {
+                    let command = job.command;
+                    let servers: Vec<Uuid> = job
+                        .unsuccessful()
+                        .into_iter()
+                        .filter(|s| self.server(*s).is_some())
+                        .collect();
+                    if self.command(command).is_none() {
+                        self.error = Some("That command no longer exists.".into());
+                    } else if !servers.is_empty() {
                         return self.start_job(command, servers);
                     }
                 }
@@ -369,6 +629,7 @@ impl App {
             settings: self.config.settings.clone(),
             known_hosts: self.known_hosts.clone()?,
             secrets: self.secrets.clone(),
+            pool: self.pool.clone(),
         })
     }
 
@@ -383,18 +644,29 @@ impl App {
         }
         self.error = None;
         self.prompts.clear();
+        self.notice = None;
         let cancel = CancellationToken::new();
+        let cmd = self.command(command).cloned();
         self.job = Some(JobView {
             id,
+            started_at: Utc::now(),
             command,
+            command_name: cmd.as_ref().map_or("?".into(), |c| c.name.clone()),
+            script: cmd.as_ref().map_or(String::new(), |c| c.script.clone()),
+            sudo: cmd.is_some_and(|c| c.sudo),
             tab: if servers.len() > 1 {
                 Tab::Summary
             } else {
                 Tab::Server(servers[0])
             },
+            labels: requests
+                .iter()
+                .map(|r| (r.server.id, (r.server.name.clone(), r.server.host.clone())))
+                .collect(),
             runs: servers.iter().map(|&s| (s, ServerRun::default())).collect(),
             servers,
             cancel: cancel.clone(),
+            from_history: false,
         });
         let max_parallel = self.config.settings.max_parallel;
         Task::run(
@@ -408,7 +680,7 @@ impl App {
         let Some(job) = &self.job else {
             return Task::none();
         };
-        if job.cancel.is_cancelled() {
+        if job.cancel.is_cancelled() || job.from_history {
             return Task::none();
         }
         let (id, command, cancel) = (job.id, job.command, job.cancel.clone());
@@ -468,10 +740,12 @@ impl App {
                 {
                     run.phase = RunPhase::Done(status, duration);
                 }
+                let save = self.save_history();
                 if let Some(p) = prompt {
                     self.prompts.push_back(p);
-                    return self.next_prompt();
+                    return Task::batch([save, self.next_prompt()]);
                 }
+                return save;
             }
             ExecEvent::JobDone { .. } => {}
         }
@@ -496,8 +770,8 @@ impl App {
                 fingerprint: fingerprint.clone(),
                 key: key.clone(),
             }),
-            RunStatus::NeedsSecret(kind) => Some(secret(*kind, false)),
-            RunStatus::SecretRejected(kind) => Some(secret(*kind, true)),
+            RunStatus::NeedsSecret { kind } => Some(secret(*kind, false)),
+            RunStatus::SecretRejected { kind } => Some(secret(*kind, true)),
             _ => None,
         }
     }
@@ -647,7 +921,11 @@ impl App {
                     },
                     |()| Message::ConfigSaved(Ok(())),
                 );
-                return Task::batch([self.save_config(), forget, self.next_prompt()]);
+                let pool = self.pool.clone();
+                let drop_conn = Task::perform(async move { pool.invalidate(id).await }, |()| {
+                    Message::ConfigSaved(Ok(()))
+                });
+                return Task::batch([self.save_config(), forget, drop_conn, self.next_prompt()]);
             }
         }
         Task::none()
@@ -694,6 +972,93 @@ impl App {
         Task::none()
     }
 
+    fn save_history(&self) -> Task<Message> {
+        let (Some(job), Some(history)) = (&self.job, self.history.clone()) else {
+            return Task::none();
+        };
+        if job.from_history || job.is_active() {
+            return Task::none();
+        }
+        let record = job.to_record();
+        Task::perform(
+            async move {
+                history
+                    .save(&record)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            },
+            Message::HistorySaved,
+        )
+    }
+
+    /// Text for "Copy": the shown server's output, or the whole job on the summary tab.
+    fn output_text(&self) -> Option<String> {
+        let job = self.job.as_ref()?;
+        Some(match job.tab {
+            Tab::Summary => job.to_record().to_text(),
+            Tab::Server(id) => job
+                .runs
+                .get(&id)?
+                .lines
+                .iter()
+                .fold(String::new(), |mut t, l| {
+                    match l {
+                        OutputLine::Stdout(s) | OutputLine::Stderr(s) => t.push_str(s),
+                    }
+                    t.push('\n');
+                    t
+                }),
+        })
+    }
+
+    fn import_row(&self, host: SshHost) -> ImportRow {
+        let user = host.user.clone().unwrap_or_else(default_user);
+        let port = host.port.unwrap_or(22);
+        let blocked = if self.config.servers.iter().any(|s| {
+            s.name.eq_ignore_ascii_case(&host.alias)
+                || (s.host == host.hostname && s.port == port && s.user == user)
+        }) {
+            Some("already added".to_string())
+        } else {
+            host.proxy_jump
+                .as_ref()
+                .map(|j| format!("needs jump host {j} (not supported yet)"))
+        };
+        ImportRow {
+            selected: blocked.is_none(),
+            blocked,
+            host,
+        }
+    }
+
+    fn on_shortcut(&mut self, shortcut: Shortcut) -> Task<Message> {
+        match (shortcut, &self.dialog) {
+            (Shortcut::Escape, Some(Dialog::ConfirmCancel)) => self.update(Message::CloseDialog),
+            (Shortcut::Escape, Some(_)) => self.update(Message::CloseDialog),
+            (Shortcut::Enter, Some(Dialog::Confirm { .. })) => self.update(Message::ConfirmRun),
+            (Shortcut::Enter, Some(Dialog::ConfirmCancel)) => self.update(Message::ConfirmCancel),
+            (Shortcut::Enter, Some(Dialog::Import(_))) => self.update(Message::ImportConfirm),
+            (_, Some(_)) => Task::none(),
+            (Shortcut::SelectAll, None) => self.update(Message::SelectAll(true)),
+            (Shortcut::SelectNone, None) => self.update(Message::SelectAll(false)),
+            (Shortcut::NewServer, None) => self.update(Message::EditServer(None)),
+            (Shortcut::NewCommand, None) => self.update(Message::EditCommand(None)),
+            (Shortcut::History, None) => self.update(Message::ShowHistory),
+            (Shortcut::Copy, None) => self.update(Message::CopyOutput),
+            (Shortcut::Export, None) => self.update(Message::ExportOutput),
+            (Shortcut::Escape, None) if self.is_busy() => self.update(Message::CancelJob),
+            _ => Task::none(),
+        }
+    }
+
+    pub fn subscription(&self) -> iced::Subscription<Message> {
+        iced::Subscription::batch([
+            iced::time::every(Duration::from_secs(30)).map(|_| Message::PoolTick),
+            iced::keyboard::listen().filter_map(shortcut),
+        ])
+    }
+
     pub fn view(&self) -> Element<'_, Message> {
         let main = row![
             views::servers::view(self),
@@ -727,4 +1092,60 @@ where
         };
         futures::join!(run(tx), forward);
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shortcut {
+    Escape,
+    Enter,
+    SelectAll,
+    SelectNone,
+    NewServer,
+    NewCommand,
+    History,
+    Copy,
+    Export,
+}
+
+/// Keyboard shortcuts (only keys no focused widget used).
+fn shortcut(event: iced::keyboard::Event) -> Option<Message> {
+    use iced::keyboard::{Event, Key, key::Named};
+    let Event::KeyPressed { key, modifiers, .. } = event else {
+        return None;
+    };
+    let s = match key.as_ref() {
+        Key::Named(Named::Escape) => Shortcut::Escape,
+        Key::Named(Named::Enter) => Shortcut::Enter,
+        Key::Character(c) if modifiers.command() => match (c, modifiers.shift()) {
+            ("a", false) => Shortcut::SelectAll,
+            ("a" | "A", true) => Shortcut::SelectNone,
+            ("n", false) => Shortcut::NewServer,
+            ("n" | "N", true) => Shortcut::NewCommand,
+            ("h", _) => Shortcut::History,
+            ("c" | "C", true) => Shortcut::Copy,
+            ("e", _) => Shortcut::Export,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(Message::Shortcut(s))
+}
+
+fn default_user() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_default()
+}
+
+/// "Upgrade (apt)" -> "upgrade-apt" for file names.
+fn slug(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').to_string()
 }

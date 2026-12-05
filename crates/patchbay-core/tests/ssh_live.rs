@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use patchbay_core::config::{AuthMethod, CommandTemplate, Server, Settings};
 use patchbay_core::exec::{ExecEvent, RunRequest, RunStatus, run_job, run_on_server};
-use patchbay_core::ssh::{KnownHosts, OutputLine};
+use patchbay_core::ssh::{KnownHosts, OutputLine, SessionPool};
 use patchbay_core::{SecretKind, SecretStore};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -25,6 +25,36 @@ struct TestSshd {
     child: Child,
     dir: PathBuf,
     port: u16,
+}
+
+impl TestSshd {
+    /// Drops all connections of this test's own sshd: its per-connection processes
+    /// are its direct children (`pkill -P <its pid>` touches nothing else).
+    fn drop_connections(&self) {
+        let _ = Command::new("pkill")
+            .args(["-TERM", "-P", &self.child.id().to_string()])
+            .status();
+    }
+}
+
+fn spawn_sshd(sshd: &Path, dir: &Path) -> Option<Child> {
+    Command::new(sshd)
+        .args(["-D", "-e", "-f"])
+        .arg(dir.join("sshd_config"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+}
+
+fn wait_for_port(port: u16) -> bool {
+    for _ in 0..50 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
 }
 
 impl Drop for TestSshd {
@@ -103,21 +133,9 @@ exit 1
     );
     std::fs::write(dir.join("sshd_config"), config).unwrap();
 
-    let child = Command::new(sshd)
-        .args(["-D", "-e", "-f"])
-        .arg(dir.join("sshd_config"))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    // Wait until it accepts connections.
-    for _ in 0..50 {
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return Some(TestSshd { child, dir, port });
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    None
+    let child = spawn_sshd(Path::new(sshd), &dir)?;
+    let test = TestSshd { child, dir, port };
+    wait_for_port(port).then_some(test)
 }
 
 fn server(sshd: &TestSshd, key: &str) -> Server {
@@ -177,6 +195,7 @@ fn request(sshd: &TestSshd, server: Server, command: CommandTemplate) -> RunRequ
         settings: Settings::default(),
         known_hosts: known_hosts(sshd),
         secrets: Arc::new(SecretStore::memory_only()),
+        pool: Arc::new(SessionPool::disabled()),
     }
 }
 
@@ -230,7 +249,7 @@ async fn unknown_host_key_then_trusted_run_streams_output() {
         None,
     )
     .await;
-    assert_eq!(status, RunStatus::ExitCode(3));
+    assert_eq!(status, RunStatus::ExitCode { code: 3 });
     assert!(lines.contains(&OutputLine::Stdout("hello".into())));
     assert!(lines.contains(&OutputLine::Stderr("oops".into())));
     assert!(lines.contains(&OutputLine::Stdout("a".into())));
@@ -264,10 +283,20 @@ async fn encrypted_key_needs_passphrase() {
         .unwrap();
 
     let (status, _) = run(&sshd, srv.clone(), "true", None).await;
-    assert_eq!(status, RunStatus::NeedsSecret(SecretKind::KeyPassphrase));
+    assert_eq!(
+        status,
+        RunStatus::NeedsSecret {
+            kind: SecretKind::KeyPassphrase
+        }
+    );
 
     let (status, _) = run(&sshd, srv.clone(), "true", Some("wrong")).await;
-    assert_eq!(status, RunStatus::SecretRejected(SecretKind::KeyPassphrase));
+    assert_eq!(
+        status,
+        RunStatus::SecretRejected {
+            kind: SecretKind::KeyPassphrase
+        }
+    );
 
     let (status, _) = run(&sshd, srv, "echo ok", Some("s3cret")).await;
     assert_eq!(status, RunStatus::Success);
@@ -279,7 +308,10 @@ async fn connection_refused_is_reported() {
     let mut srv = server(&sshd, "client_key");
     srv.port = 1; // nothing listens there
     let (status, _) = run(&sshd, srv, "true", None).await;
-    assert!(matches!(status, RunStatus::Failed(_)), "{status:?}");
+    assert!(
+        matches!(status, RunStatus::Failed { error: _ }),
+        "{status:?}"
+    );
 }
 
 /// Collects all events of a job until `JobDone`.
@@ -450,11 +482,11 @@ async fn sudo_password_flow() {
     let kind = SecretKind::SudoPassword;
 
     let (status, _) = run_sudo(&sshd, &srv, &secrets, "echo hi").await;
-    assert_eq!(status, RunStatus::NeedsSecret(kind));
+    assert_eq!(status, RunStatus::NeedsSecret { kind });
 
     secrets.set(srv.id, kind, "wrong".into(), false).unwrap();
     let (status, _) = run_sudo(&sshd, &srv, &secrets, "echo hi").await;
-    assert_eq!(status, RunStatus::SecretRejected(kind));
+    assert_eq!(status, RunStatus::SecretRejected { kind });
     assert_eq!(
         secrets.get(srv.id, kind),
         None,
@@ -477,4 +509,79 @@ async fn sudo_without_password_needs_no_secret() {
     let (status, lines) = run_sudo(&sshd, &srv, &secrets, "echo 'it''s' ok").await;
     assert_eq!(status, RunStatus::Success);
     assert_eq!(lines, vec![OutputLine::Stdout("its ok".into())]);
+}
+
+/// Runs `script` with a given pool, returns the status.
+async fn run_pooled(
+    sshd: &TestSshd,
+    srv: &Server,
+    pool: &Arc<SessionPool>,
+    script: &str,
+) -> RunStatus {
+    let mut req = request(sshd, srv.clone(), command(script));
+    req.pool = pool.clone();
+    let (tx, mut rx) = mpsc::channel(1024);
+    tokio::spawn(run_on_server(req, tx, CancellationToken::new()));
+    loop {
+        if let ExecEvent::Finished { status, .. } = rx.recv().await.expect("Finished") {
+            return status;
+        }
+    }
+}
+
+#[tokio::test]
+async fn pool_reuses_connections() {
+    let sshd = sshd_or_skip!();
+    let srv = trusted_server(&sshd);
+    let pool = Arc::new(SessionPool::new(Duration::from_secs(60)));
+    for _ in 0..3 {
+        assert_eq!(
+            run_pooled(&sshd, &srv, &pool, "true").await,
+            RunStatus::Success
+        );
+    }
+    assert_eq!(pool.connects(), 1);
+    assert_eq!(pool.open_connections(), 1);
+
+    // Changed connection settings: not reused.
+    let mut other_user = srv.clone();
+    other_user.user = "someone-else".into();
+    let _ = run_pooled(&sshd, &other_user, &pool, "true").await;
+    assert_eq!(pool.connects(), 1, "failed connect is not counted");
+    assert_eq!(pool.open_connections(), 0, "old connection was replaced");
+}
+
+#[tokio::test]
+async fn pool_reconnects_when_connection_died() {
+    let sshd = sshd_or_skip!();
+    let srv = trusted_server(&sshd);
+    let pool = Arc::new(SessionPool::new(Duration::from_secs(60)));
+    assert_eq!(
+        run_pooled(&sshd, &srv, &pool, "true").await,
+        RunStatus::Success
+    );
+
+    sshd.drop_connections();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert_eq!(
+        run_pooled(&sshd, &srv, &pool, "echo again").await,
+        RunStatus::Success
+    );
+    assert_eq!(pool.connects(), 2);
+}
+
+#[tokio::test]
+async fn pool_evicts_idle_connections() {
+    let sshd = sshd_or_skip!();
+    let srv = trusted_server(&sshd);
+    let pool = Arc::new(SessionPool::new(Duration::from_millis(200)));
+    assert_eq!(
+        run_pooled(&sshd, &srv, &pool, "true").await,
+        RunStatus::Success
+    );
+    assert_eq!(pool.evict_idle(), 0);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(pool.evict_idle(), 1);
+    assert_eq!(pool.open_connections(), 0);
 }

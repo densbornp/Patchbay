@@ -27,6 +27,9 @@ pub enum Error {
         "HOST KEY OF {host} HAS CHANGED ({fingerprint}) – possible man-in-the-middle attack, refusing to connect"
     )]
     HostKeyChanged { host: String, fingerprint: String },
+    /// The connection died before a command could be started.
+    #[error("connection lost: {0}")]
+    ConnectionLost(String),
     #[error("key file: {0}")]
     Key(String),
     #[error("command timed out after {0:?}")]

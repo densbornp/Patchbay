@@ -4,7 +4,7 @@ use iced::widget::{
 use iced::{Color, Element, Font, Length};
 use patchbay_core::SecretKind;
 
-use crate::app::{App, Dialog};
+use crate::app::{App, Dialog, ImportRow};
 use crate::message::Message;
 
 /// Puts `dialog` on top of `base`, dimming and blocking the background.
@@ -187,6 +187,8 @@ pub fn view<'a>(app: &'a App, dialog: &'a Dialog) -> Element<'a, Message> {
             col.push(row![cancel(), button("Connect").on_press(Message::SubmitSecret)].spacing(8))
                 .into()
         }
+        Dialog::History(list) => history(list),
+        Dialog::Import(rows) => import(rows),
         Dialog::ServerForm(form) => super::forms::server(app, form),
         Dialog::CommandForm(form) => super::forms::command(form),
     };
@@ -196,4 +198,100 @@ pub fn view<'a>(app: &'a App, dialog: &'a Dialog) -> Element<'a, Message> {
         .width(Length::Shrink)
         .style(container::rounded_box)
         .into()
+}
+
+fn history(list: &[patchbay_core::history::JobSummary]) -> Element<'_, Message> {
+    let mut rows = column![].spacing(4);
+    if list.is_empty() {
+        rows = rows.push(text("No commands have been run yet."));
+    }
+    for job in list {
+        let when = job
+            .started_at
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M");
+        let result = if job.succeeded == job.servers {
+            text(format!("✔ {}/{}", job.succeeded, job.servers)).style(text::success)
+        } else {
+            text(format!("✖ {}/{} ok", job.succeeded, job.servers)).style(text::danger)
+        };
+        rows = rows.push(
+            button(
+                row![
+                    text(when.to_string()).width(Length::Fixed(140.0)),
+                    text(&job.command_name).width(Length::Fill),
+                    result,
+                ]
+                .spacing(8),
+            )
+            .style(button::secondary)
+            .width(Length::Fill)
+            .on_press(Message::OpenHistory(job.path.clone())),
+        );
+    }
+    column![
+        text("History").size(20),
+        text("Click an entry to show its output.").size(12),
+        scrollable(rows).height(Length::Fixed(360.0)),
+        row![
+            iced::widget::space::horizontal(),
+            button("Close")
+                .style(button::secondary)
+                .on_press(Message::CloseDialog)
+        ],
+    ]
+    .spacing(12)
+    .width(Length::Fixed(600.0))
+    .into()
+}
+
+fn import(rows: &[ImportRow]) -> Element<'_, Message> {
+    let mut list = column![].spacing(6);
+    if rows.is_empty() {
+        list = list.push(text("No hosts found in ~/.ssh/config."));
+    }
+    for (i, r) in rows.iter().enumerate() {
+        let h = &r.host;
+        let mut detail = h.hostname.clone();
+        if let Some(port) = h.port.filter(|p| *p != 22) {
+            detail += &format!(":{port}");
+        }
+        if let Some(user) = &h.user {
+            detail = format!("{user}@{detail}");
+        }
+        if let Some(key) = &h.identity_file {
+            detail += &format!("  · key {key}");
+        }
+        let mut info = column![text(&h.alias), text(detail).size(12)];
+        if let Some(why) = &r.blocked {
+            info = info.push(text(why).size(12).style(text::warning));
+        }
+        let mut check = checkbox(r.selected);
+        if r.blocked.is_none() {
+            check = check.on_toggle(move |on| Message::ImportToggle(i, on));
+        }
+        list = list.push(row![check, info].spacing(8));
+    }
+    let count = rows
+        .iter()
+        .filter(|r| r.selected && r.blocked.is_none())
+        .count();
+    column![
+        text("Import from ~/.ssh/config").size(20),
+        text("Hosts with IdentityFile use that key, the others the SSH agent. Tags can be added afterwards.")
+            .size(12),
+        scrollable(list).height(Length::Fixed(320.0)),
+        row![
+            iced::widget::space::horizontal(),
+            button("Cancel")
+                .style(button::secondary)
+                .on_press(Message::CloseDialog),
+            button(text(format!("Import {count}")))
+                .on_press_maybe((count > 0).then_some(Message::ImportConfirm)),
+        ]
+        .spacing(8),
+    ]
+    .spacing(12)
+    .width(Length::Fixed(600.0))
+    .into()
 }

@@ -12,8 +12,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let mut list = column![
         row![
             text("Servers").size(20).width(Length::Fill),
+            button(text("Import").size(13))
+                .style(button::secondary)
+                .padding([3, 8])
+                .on_press(Message::ImportSshConfig),
             button("+ Add").on_press(Message::EditServer(None)),
         ]
+        .spacing(4)
         .align_y(Alignment::Center),
         checkbox(all)
             .label("Select all")
