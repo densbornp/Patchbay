@@ -1,0 +1,7 @@
+//! Configuration model and persistence.
+
+mod model;
+mod store;
+
+pub use model::*;
+pub use store::ConfigStore;

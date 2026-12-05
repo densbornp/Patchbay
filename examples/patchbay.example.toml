@@ -1,0 +1,60 @@
+# Copy to:
+#   Linux:   ~/.config/patchbay/patchbay.toml
+#   macOS:   ~/Library/Application Support/patchbay/patchbay.toml
+#   Windows: %APPDATA%\patchbay\config\patchbay.toml
+# Passwords and key passphrases are NEVER stored here – they go into the OS keyring.
+
+[settings]
+max_parallel = 8
+connect_timeout_secs = 10
+command_timeout_secs = 1800
+
+[[server]]
+name = "web-01"
+host = "web-01.example.lan"
+user = "admin"
+tags = ["prod", "debian"]
+auth = { type = "agent" }
+
+[[server]]
+name = "db-01"
+host = "10.0.0.20"
+port = 2222
+user = "admin"
+tags = ["prod", "fedora"]
+auth = { type = "key_file", path = "~/.ssh/id_ed25519" }
+
+[[command]]
+name = "Check for updates (apt)"
+script = "apt-get update && apt list --upgradable"
+sudo = true
+only_tags = ["debian"]
+
+[[command]]
+name = "Upgrade (apt)"
+script = "DEBIAN_FRONTEND=noninteractive apt-get -y upgrade"
+sudo = true
+confirm = true
+only_tags = ["debian"]
+
+[[command]]
+name = "Upgrade (dnf)"
+script = "dnf -y upgrade --refresh"
+sudo = true
+confirm = true
+only_tags = ["fedora"]
+
+[[command]]
+name = "Reboot required?"
+script = "test -f /var/run/reboot-required && echo 'yes' || needs-restarting -r || echo 'no'"
+
+[[command]]
+name = "Uptime / load"
+script = "uptime"
+
+[[command]]
+name = "Reboot"
+script = "systemctl reboot"
+sudo = true
+confirm = true
+timeout_secs = 30

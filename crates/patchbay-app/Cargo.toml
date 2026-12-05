@@ -1,0 +1,20 @@
+[package]
+name = "patchbay"
+description = "Desktop GUI for running predefined commands on many servers over SSH"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "patchbay"
+path = "src/main.rs"
+
+[dependencies]
+patchbay-core.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+futures.workspace = true
+iced.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
