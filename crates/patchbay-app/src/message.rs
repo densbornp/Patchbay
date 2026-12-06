@@ -1,6 +1,7 @@
 use iced::widget::text_editor;
 use patchbay_core::SecretKind;
 use patchbay_core::config::Config;
+use patchbay_core::config::commands_file::SharedCommand;
 use patchbay_core::exec::{ExecEvent, RunStatus};
 use uuid::Uuid;
 
@@ -72,6 +73,14 @@ pub enum Message {
     SshConfigLoaded(Result<Vec<SshHost>, String>),
     ImportToggle(usize, bool),
     ImportConfirm,
+    /// Save all commands to a JSON file.
+    ExportCommands,
+    /// Pick a JSON file and show its commands for import.
+    ImportCommands,
+    CommandsFileLoaded(Result<Option<Vec<SharedCommand>>, String>),
+    CommandImportToggle(usize, bool),
+    CommandImportAll(bool),
+    CommandImportConfirm,
     Shortcut(Shortcut),
 
     // Look

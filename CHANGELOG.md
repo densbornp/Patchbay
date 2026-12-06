@@ -4,6 +4,15 @@ User-facing changes per version. The section of a version becomes the text of it
 GitHub release and is shown in the app's "Update available" dialog, so write it for
 users. Markdown works (headings, lists, **bold**, `code`, links).
 
+## Unreleased
+
+### Added
+- Import and export commands as a JSON file. On import you choose which commands to
+  add; ones you already have are shown but can't be imported twice.
+- The output can be selected and copied in parts (Ctrl+C); "Copy all" above the output
+  copies all of it.
+- The version is shown at the bottom of the sidebar; click it to see what changed.
+
 ## 0.2.0 - 2026-12-06
 
 ### Added

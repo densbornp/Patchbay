@@ -5,6 +5,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use iced::widget::row;
 use iced::{Element, Task};
+use patchbay_core::config::commands_file::{self, SharedCommand};
 use patchbay_core::config::ssh_config::{self, SshHost};
 use patchbay_core::config::{AuthMethod, CommandTemplate, Config, ConfigStore, Server};
 use patchbay_core::exec::{
@@ -304,11 +305,48 @@ pub enum Dialog {
     CommandForm(Box<CommandForm>),
     History(Vec<JobSummary>),
     Import(Vec<ImportRow>),
+    /// Commands from a JSON file, to pick which to import.
+    ImportCommands(Vec<CommandImportRow>),
     Settings(Box<SettingsForm>),
     /// New version: notes, "Update now" (state in [`App::available`]).
     Update,
     /// What changed up to the running version.
     Changelog(Vec<crate::update::Notes>),
+}
+
+/// A command from an imported file.
+pub struct CommandImportRow {
+    pub command: SharedCommand,
+    pub selected: bool,
+    /// Why it can't be imported (already there, twice in the file).
+    pub blocked: Option<String>,
+}
+
+/// Rows for the import dialog: commands already in the list (or repeated in the file)
+/// are shown but can't be selected.
+pub fn command_import_rows(
+    existing: &[CommandTemplate],
+    commands: Vec<SharedCommand>,
+) -> Vec<CommandImportRow> {
+    let mut earlier: Vec<CommandTemplate> = vec![];
+    commands
+        .into_iter()
+        .map(|command| {
+            let blocked = command.conflict(existing).or_else(|| {
+                command
+                    .conflict(&earlier)
+                    .map(|_| "twice in the file".to_string())
+            });
+            if blocked.is_none() {
+                earlier.push(command.clone().into_template());
+            }
+            CommandImportRow {
+                selected: blocked.is_none(),
+                blocked,
+                command,
+            }
+        })
+        .collect()
 }
 
 /// A host from ~/.ssh/config in the import dialog.
@@ -548,6 +586,97 @@ impl App {
                     && row.blocked.is_none()
                 {
                     row.selected = on;
+                }
+            }
+            Message::ExportCommands => {
+                if self.config.commands.is_empty() {
+                    return Task::none();
+                }
+                let json = commands_file::export(&self.config.commands);
+                let name = format!(
+                    "patchbay-commands-{}.json",
+                    chrono::Local::now().format("%Y%m%d")
+                );
+                return Task::perform(
+                    async move {
+                        let Some(file) = rfd::AsyncFileDialog::new()
+                            .set_title("Export commands")
+                            .set_file_name(name)
+                            .add_filter("JSON", &["json"])
+                            .save_file()
+                            .await
+                        else {
+                            return Ok(None);
+                        };
+                        let path = file.path().to_path_buf();
+                        tokio::fs::write(&path, json)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(Some(path))
+                    },
+                    Message::Exported,
+                );
+            }
+            Message::ImportCommands => {
+                return Task::perform(
+                    async {
+                        let Some(file) = rfd::AsyncFileDialog::new()
+                            .set_title("Import commands")
+                            .add_filter("JSON", &["json"])
+                            .pick_file()
+                            .await
+                        else {
+                            return Ok(None);
+                        };
+                        let path = file.path().to_path_buf();
+                        let json = tokio::fs::read_to_string(&path)
+                            .await
+                            .map_err(|e| format!("{}: {e}", path.display()))?;
+                        commands_file::parse(&json)
+                            .map(Some)
+                            .map_err(|e| format!("{}: {e}", path.display()))
+                    },
+                    Message::CommandsFileLoaded,
+                );
+            }
+            Message::CommandsFileLoaded(Ok(Some(commands))) => {
+                let rows = command_import_rows(&self.config.commands, commands);
+                self.dialog = Some(Dialog::ImportCommands(rows));
+            }
+            Message::CommandsFileLoaded(Ok(None)) => {}
+            Message::CommandsFileLoaded(Err(e)) => {
+                self.error = Some(format!("Import failed: {e}"));
+            }
+            Message::CommandImportToggle(i, on) => {
+                if let Some(Dialog::ImportCommands(rows)) = &mut self.dialog
+                    && let Some(row) = rows.get_mut(i)
+                    && row.blocked.is_none()
+                {
+                    row.selected = on;
+                }
+            }
+            Message::CommandImportAll(on) => {
+                if let Some(Dialog::ImportCommands(rows)) = &mut self.dialog {
+                    for row in rows.iter_mut().filter(|r| r.blocked.is_none()) {
+                        row.selected = on;
+                    }
+                }
+            }
+            Message::CommandImportConfirm => {
+                if let Some(Dialog::ImportCommands(rows)) = self.dialog.take() {
+                    let mut added = 0;
+                    for row in rows
+                        .into_iter()
+                        .filter(|r| r.selected && r.blocked.is_none())
+                    {
+                        self.config.commands.push(row.command.into_template());
+                        added += 1;
+                    }
+                    self.notice = Some(match added {
+                        1 => "Imported 1 command.".to_string(),
+                        n => format!("Imported {n} commands."),
+                    });
+                    return Task::batch([self.save_config(), self.next_prompt()]);
                 }
             }
             Message::ImportConfirm => {
@@ -1385,6 +1514,9 @@ impl App {
             (Shortcut::Enter, Some(Dialog::Confirm { .. })) => self.update(Message::ConfirmRun),
             (Shortcut::Enter, Some(Dialog::ConfirmCancel)) => self.update(Message::ConfirmCancel),
             (Shortcut::Enter, Some(Dialog::Import(_))) => self.update(Message::ImportConfirm),
+            (Shortcut::Enter, Some(Dialog::ImportCommands(_))) => {
+                self.update(Message::CommandImportConfirm)
+            }
             (_, Some(_)) => Task::none(),
             (Shortcut::SelectAll, None) => self.update(Message::SelectAll(true)),
             (Shortcut::SelectNone, None) => self.update(Message::SelectAll(false)),
@@ -1510,6 +1642,79 @@ fn slug(s: &str) -> String {
         }
     }
     out.trim_matches('-').to_string()
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    fn shared(name: &str, script: &str) -> SharedCommand {
+        SharedCommand {
+            name: name.into(),
+            description: String::new(),
+            script: script.into(),
+            sudo: false,
+            confirm: false,
+            timeout_secs: None,
+            only_tags: vec![],
+        }
+    }
+
+    #[test]
+    fn existing_and_repeated_commands_are_blocked() {
+        let existing = [shared("Uptime", "uptime").into_template()];
+        let rows = command_import_rows(
+            &existing,
+            vec![
+                shared("uptime", "uptime -p"),
+                shared("Upgrade", "apt-get -y upgrade"),
+                shared("Upgrade", "dnf -y upgrade"),
+                shared("Disk", "df -h"),
+            ],
+        );
+        let state: Vec<_> = rows
+            .iter()
+            .map(|r| (r.selected, r.blocked.as_deref()))
+            .collect();
+        assert_eq!(
+            state,
+            [
+                (false, Some("already in your commands")),
+                (true, None),
+                (false, Some("twice in the file")),
+                (true, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn confirm_adds_only_selected_importable_commands() {
+        let mut app = App::default();
+        app.config
+            .commands
+            .push(shared("Uptime", "uptime").into_template());
+        let rows = command_import_rows(
+            &app.config.commands,
+            vec![
+                shared("Uptime", "uptime"),
+                shared("Disk", "df -h"),
+                shared("Memory", "free -h"),
+            ],
+        );
+        app.dialog = Some(Dialog::ImportCommands(rows));
+        let _ = app.update(Message::CommandImportToggle(0, true)); // blocked: ignored
+        let _ = app.update(Message::CommandImportToggle(2, false));
+        let _ = app.update(Message::CommandImportConfirm);
+        let names: Vec<_> = app
+            .config
+            .commands
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, ["Uptime", "Disk"]);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.notice.as_deref(), Some("Imported 1 command."));
+    }
 }
 
 #[cfg(test)]

@@ -15,6 +15,16 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let header = row![
         ui::heading("Commands"),
         ui::hspace(),
+        ui::icon_button(
+            Icon::Import,
+            "Import commands from a JSON file",
+            Some(Message::ImportCommands)
+        ),
+        ui::icon_button(
+            Icon::Export,
+            "Export all commands to a JSON file",
+            (!app.config.commands.is_empty()).then_some(Message::ExportCommands)
+        ),
         ui::labeled(
             Icon::Plus,
             "New",
@@ -22,6 +32,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             Some(Message::EditCommand(None))
         ),
     ]
+    .spacing(6)
     .align_y(Alignment::Center);
 
     let target: Element<'_, Message> = match targets.as_slice() {
@@ -123,7 +134,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .into()
 }
 
-fn preview(script: &str) -> String {
+pub fn preview(script: &str) -> String {
     let first = script.lines().next().unwrap_or_default();
     if first.chars().count() > 42 || script.lines().count() > 1 {
         format!("{}…", first.chars().take(42).collect::<String>())

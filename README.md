@@ -20,6 +20,14 @@ Download a package for your system from the
 To build from source: `cargo build --release -p patchbay` (binary in `target/release/`).
 See [docs/RELEASING.md](docs/RELEASING.md) for packaging.
 
+## Sharing commands
+
+The import and export buttons above the command list save all commands to a JSON
+file and read such files back (format: `patchbay-commands`, see
+`crates/patchbay-core/src/config/commands_file.rs`). On import you pick which commands
+to add; commands that are already in your list (same name, or same script) and
+repeats within the file are shown but can't be selected.
+
 ## Updates
 
 Patchbay checks for a new version when it starts (Settings → Updates turns that off or
@@ -82,7 +90,7 @@ PATCHBAY_CONFIG=target/dev-sshd/patchbay.toml cargo run -p patchbay
 ```
 
 For UI work, the `screenshot` feature renders a scene to a PNG and exits
-(scenes: `main`, `run`, `terminal`, `follow`, `paused`, `other`, `confirm`, `settings`, `server`, `command`, `history`, `update`, `badge`, `downloading`, `update-settings`, `changelog`, `changelog-update`):
+(scenes: `main`, `run`, `terminal`, `follow`, `paused`, `other`, `confirm`, `settings`, `server`, `command`, `history`, `update`, `badge`, `downloading`, `update-settings`, `changelog`, `changelog-update`, `import-commands`):
 
 ```bash
 PATCHBAY_CONFIG=target/dev-sshd/patchbay.toml PATCHBAY_SCREENSHOT=shot.png \

@@ -4,7 +4,7 @@
 
 1. Bump `version` in the root `Cargo.toml` (`[workspace.package]`) and add a
    `<release>` entry to `packaging/linux/com.burningstack.Patchbay.metainfo.xml`.
-2. Write the version's section in `CHANGELOG.md` (`## 0.2.0 - 2026-12-20`). It becomes
+2. Rename `## Unreleased` in `CHANGELOG.md` to the version (`## 0.3.0 - 2026-12-20`). It becomes
    the release text on GitHub and is what users see in the app's update dialog
    (`scripts/changelog.sh 0.2.0` prints it). The workflow fails without it.
 3. Commit, then tag and push:

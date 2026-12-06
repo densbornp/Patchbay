@@ -6,7 +6,7 @@ use iced::{Alignment, Element, Font, Length, Theme};
 use patchbay_core::SecretKind;
 
 use super::ui::{self, BOLD};
-use crate::app::{App, Dialog, ImportRow};
+use crate::app::{App, CommandImportRow, Dialog, ImportRow};
 use crate::icons::{Icon, tinted};
 use crate::message::Message;
 use crate::style;
@@ -234,6 +234,7 @@ pub fn view<'a>(app: &'a App, dialog: &'a Dialog) -> Element<'a, Message> {
         }
         Dialog::History(list) => history(list),
         Dialog::Import(rows) => import(rows),
+        Dialog::ImportCommands(rows) => import_commands(rows),
         Dialog::ServerForm(form) => super::forms::server(app, form),
         Dialog::CommandForm(form) => super::forms::command(form),
         Dialog::Settings(form) => super::settings::view(app, form),
@@ -362,5 +363,120 @@ fn import(rows: &[ImportRow]) -> Element<'_, Message> {
             .into(),
         ]),
         620.0,
+    )
+}
+
+fn import_commands(rows: &[CommandImportRow]) -> Element<'_, Message> {
+    let importable = rows.iter().filter(|r| r.blocked.is_none()).count();
+    let count = rows
+        .iter()
+        .filter(|r| r.selected && r.blocked.is_none())
+        .count();
+
+    let mut list = column![].spacing(2);
+    if rows.is_empty() {
+        list = list.push(container(ui::muted("The file contains no commands.")).padding([24, 0]));
+    }
+    for (i, r) in rows.iter().enumerate() {
+        let c = &r.command;
+        let mut badges = row![].spacing(6);
+        if c.sudo {
+            badges = badges.push(ui::badge(Some(Icon::Lock), "sudo", |t: &Theme| {
+                t.palette().warning
+            }));
+        }
+        if c.confirm {
+            badges = badges.push(ui::badge(Some(Icon::Shield), "confirm", |t: &Theme| {
+                t.palette().danger
+            }));
+        }
+        for tag in &c.only_tags {
+            badges = badges.push(ui::badge(Some(Icon::Tag), tag.as_str(), style::muted));
+        }
+        let mut info = column![
+            row![
+                text(&c.name).size(14).font(BOLD),
+                badges.wrap().vertical_spacing(4)
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+        ]
+        .spacing(2);
+        if !c.description.is_empty() {
+            info = info.push(ui::muted(c.description.as_str()).size(12));
+        }
+        info = info.push(
+            text(super::commands::preview(&c.script))
+                .font(Font::MONOSPACE)
+                .size(12)
+                .style(style::muted_text),
+        );
+        let mut check = checkbox(r.selected).size(15);
+        if r.blocked.is_none() {
+            check = check.on_toggle(move |on| Message::CommandImportToggle(i, on));
+        }
+        let mut line = row![check, info.width(Length::Fill)]
+            .spacing(10)
+            .align_y(Alignment::Center);
+        if let Some(why) = &r.blocked {
+            line = line.push(ui::badge(None, why.as_str(), |t: &Theme| {
+                t.palette().warning
+            }));
+        }
+        let blocked = r.blocked.is_some();
+        list = list.push(container(line).padding([8, 10]).style(move |t: &Theme| {
+            if blocked {
+                container::Style {
+                    text_color: Some(style::muted(t)),
+                    ..Default::default()
+                }
+            } else {
+                container::Style::default()
+            }
+        }));
+    }
+
+    let all = importable > 0 && count == importable;
+    let mut head = row![].spacing(10).align_y(Alignment::Center);
+    if importable > 0 {
+        head = head.push(
+            checkbox(all)
+                .label("Select all")
+                .size(15)
+                .text_size(13)
+                .on_toggle(Message::CommandImportAll),
+        );
+    }
+    head = head.push(ui::hspace()).push(
+        ui::muted(match (importable, rows.len()) {
+            (0, 0) => String::new(),
+            (0, _) => "All of these are already in your commands.".to_string(),
+            (n, total) if n == total => format!("{total} commands in the file."),
+            (n, total) => format!("{n} of {total} can be imported."),
+        })
+        .size(12),
+    );
+
+    frame(
+        Icon::Import,
+        "Import commands",
+        column![
+            head,
+            container(ui::vscroll(list).height(Length::Shrink))
+                .max_height(380)
+                .style(style::card),
+        ]
+        .spacing(10),
+        footer(vec![
+            cancel("Cancel"),
+            ui::labeled_filled(
+                Icon::Import,
+                format!("Import {count}"),
+                style::primary,
+                (count > 0).then_some(Message::CommandImportConfirm),
+            )
+            .into(),
+        ]),
+        640.0,
     )
 }

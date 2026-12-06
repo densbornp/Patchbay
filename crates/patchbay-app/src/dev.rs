@@ -6,7 +6,7 @@
 //! ```
 //! Scenes: `main` (default), `run`, `terminal`, `follow`, `paused`, `other`, `confirm`, `settings`, `server`, `command`, `history`,
 //! `update` (dialog), `badge` (dialog closed), `downloading`, `update-settings`,
-//! `changelog`, `changelog-update` (with a newer version found).
+//! `changelog`, `changelog-update` (with a newer version found), `import-commands`.
 
 use std::time::Duration;
 
@@ -121,6 +121,20 @@ pub fn scene(app: &mut App) -> Task<Message> {
         "command" => Task::batch([app.update(Message::EditCommand(first_cmd)), wait(800)]),
         "history" => Task::batch([app.update(Message::ShowHistory), wait(1200)]),
         "changelog" => Task::batch([app.update(Message::ShowChangelog), wait(800)]),
+        "import-commands" => {
+            let json = r#"{"format":"patchbay-commands","version":1,"commands":[
+                {"name":"Uptime","script":"uptime"},
+                {"name":"Upgrade Debian","description":"Update package lists, then upgrade everything",
+                 "script":"apt-get update && apt-get -y upgrade","sudo":true,"only_tags":["debian"]},
+                {"name":"Reboot","description":"Restart the server","script":"systemctl reboot",
+                 "sudo":true,"confirm":true},
+                {"name":"Disk usage","script":"df -h -x tmpfs -x devtmpfs"},
+                {"name":"Free disk space","script":"df -h -x tmpfs -x devtmpfs"}
+            ]}"#;
+            let commands = patchbay_core::config::commands_file::parse(json).map(Some);
+            let _ = app.update(Message::CommandsFileLoaded(commands));
+            wait(800)
+        }
         "update" | "badge" | "downloading" | "update-settings" | "changelog-update" => {
             app.install = patchbay_core::update::Install::Deb;
             let _ = app.update(Message::UpdateChecked {
