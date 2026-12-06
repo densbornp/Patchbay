@@ -2,8 +2,9 @@
 //!
 //! * [`check`] lists the releases and returns the newest one that is newer than the
 //!   running version, with the release notes of every version in between.
-//! * [`download`] fetches the package that fits this installation ([`Install`]) and
-//!   verifies it against the release's `SHA256SUMS.txt`.
+//! * [`download`] fetches the package that fits this installation ([`Install`]) into a
+//!   folder only this user can write to and verifies it against the release's
+//!   `SHA256SUMS.txt`. A release without that file is refused.
 //! * [`install`] installs it (and starts the new version); the caller then exits.
 //!
 //! The repository may be private: [`Source::token`] is then a read-only token.
@@ -308,14 +309,22 @@ impl Install {
     }
 
     /// Directory to download into. The AppImage goes next to the old one, so it can be
-    /// swapped with a rename.
+    /// swapped with a rename. Packages go to the user's cache directory, never to a
+    /// fixed name in the shared temp directory: on Linux `/tmp` is writable by every
+    /// user, and a package that is installed as root must not be swappable by them
+    /// between the checksum check and the install.
     pub fn download_dir(&self) -> PathBuf {
         match self {
             Install::AppImage(path) => path
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(std::env::temp_dir),
-            _ => std::env::temp_dir().join("patchbay-update"),
+            _ => directories::ProjectDirs::from("", "", "patchbay")
+                .map(|d| d.cache_dir().join("update"))
+                .unwrap_or_else(|| {
+                    // No home directory: a fresh, unguessable name in the temp dir.
+                    std::env::temp_dir().join(format!("patchbay-update-{}", uuid::Uuid::new_v4()))
+                }),
         }
     }
 }
@@ -389,31 +398,32 @@ pub async fn download(
         .asset
         .as_ref()
         .ok_or_else(|| anyhow!("no package for this installation"))?;
+    // Never install what can't be verified.
+    let sums = update.checksums.as_ref().ok_or_else(|| {
+        anyhow!(
+            "this release has no {CHECKSUMS}, so the download can't be verified. \
+             Please update by hand: {}",
+            update.page
+        )
+    })?;
+    prepare_dir(dir)?;
     let client = source.client(None)?;
+    let text = fetch(source, &client, sums).await?.text().await?;
+    let expected = checksum_for(&text, &asset.name)
+        .ok_or_else(|| anyhow!("{} is not listed in {CHECKSUMS}", asset.name))?;
 
-    let expected = match &update.checksums {
-        Some(sums) => {
-            let text = fetch(source, &client, sums).await?.text().await?;
-            Some(
-                checksum_for(&text, &asset.name)
-                    .ok_or_else(|| anyhow!("{} is not listed in {CHECKSUMS}", asset.name))?,
-            )
-        }
-        None => {
-            tracing::warn!("release has no {CHECKSUMS}, cannot verify the download");
-            None
-        }
-    };
-
-    tokio::fs::create_dir_all(dir)
-        .await
-        .with_context(|| format!("cannot create {}", dir.display()))?;
     let dest = dir.join(&asset.name);
     let part = dir.join(format!(".{}.part", asset.name));
+    // A leftover from an interrupted download; create_new below refuses anything that
+    // is still there (e.g. a symlink planted by someone else).
+    let _ = tokio::fs::remove_file(&part).await;
     let result = async {
         let mut resp = fetch(source, &client, asset).await?;
         let total = resp.content_length().or(Some(asset.size));
-        let mut file = tokio::fs::File::create(&part)
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part)
             .await
             .with_context(|| format!("cannot write to {}", dir.display()))?;
         let mut hasher = Sha256::new();
@@ -429,9 +439,7 @@ pub async fn download(
         file.flush().await?;
         drop(file);
         let actual = hex(&hasher.finalize());
-        if let Some(expected) = &expected
-            && !expected.eq_ignore_ascii_case(&actual)
-        {
+        if !expected.eq_ignore_ascii_case(&actual) {
             bail!("the download is damaged (checksum mismatch), please try again");
         }
         tokio::fs::rename(&part, &dest).await?;
@@ -442,6 +450,35 @@ pub async fn download(
         let _ = tokio::fs::remove_file(&part).await;
     }
     result
+}
+
+/// Creates the download directory (only the user can enter a new one) and refuses one
+/// that other users could write to: they could swap the package after it was checked.
+/// A sticky directory (like `/tmp` itself) is fine, there nobody can replace or delete
+/// another user's files.
+fn prepare_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .with_context(|| format!("cannot create {}", dir.display()))?;
+        let mode = std::fs::metadata(dir)
+            .with_context(|| format!("cannot read {}", dir.display()))?
+            .permissions()
+            .mode();
+        if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+            bail!(
+                "{} can be written by other users, refusing to download the update there",
+                dir.display()
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    Ok(())
 }
 
 async fn fetch(
@@ -748,6 +785,70 @@ mod tests {
         assert_eq!(release_body(&r), "Patchbay v0.2.0");
     }
 
+    fn deb_update(checksums: Option<Asset>) -> Update {
+        let asset = |name: &str| Asset {
+            name: name.into(),
+            url: "http://127.0.0.1:9/unreachable".into(),
+            size: 1,
+        };
+        Update {
+            version: v("9.0.0"),
+            page: "https://example.com/release".into(),
+            notes: vec![],
+            asset: Some(asset("patchbay_9.0.0-1_amd64.deb")),
+            checksums: checksums.map(|_| asset(CHECKSUMS)),
+        }
+    }
+
+    fn scratch_dir() -> PathBuf {
+        std::env::temp_dir().join(format!("patchbay-update-test-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[tokio::test]
+    async fn refuses_release_without_checksums() {
+        let dir = scratch_dir();
+        let (tx, _rx) = mpsc::channel(1);
+        let err = download(&Source::github(None), &deb_update(None), &dir, tx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(CHECKSUMS), "{err}");
+        assert!(err.contains("https://example.com/release"), "{err}");
+        assert!(
+            !dir.exists(),
+            "nothing may be created for an unverifiable update"
+        );
+    }
+
+    #[test]
+    fn package_downloads_stay_out_of_the_shared_temp_dir() {
+        for install in [Install::Deb, Install::Rpm] {
+            assert_ne!(
+                install.download_dir(),
+                std::env::temp_dir().join("patchbay-update")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn download_dir_is_private_and_others_writable_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir().join("nested");
+        prepare_dir(&dir).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = prepare_dir(&dir).unwrap_err().to_string();
+        assert!(err.contains("other users"), "{err}");
+
+        // Sticky, like /tmp: allowed.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        prepare_dir(&dir).unwrap();
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
     #[test]
     fn token_is_not_debug_printed() {
         let s = Source::github(Some("github_pat_secret".into()));
@@ -769,16 +870,11 @@ mod tests {
             .unwrap()
             .expect("ripgrep has releases");
         assert!(u.notes.len() > 1);
-        let asset = u.asset.clone().expect("ripgrep ships a .deb");
-        let dir = std::env::temp_dir().join(format!("patchbay-update-test-{}", std::process::id()));
-        let (tx, mut rx) = mpsc::channel(1024);
-        let path = download(&source, &u, &dir, tx).await.unwrap();
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), asset.size);
-        let mut last = (0, None);
-        while let Ok(p) = rx.try_recv() {
-            last = p;
-        }
-        assert_eq!(last.0, asset.size);
-        std::fs::remove_dir_all(dir).unwrap();
+        assert!(u.asset.is_some(), "ripgrep ships a .deb");
+        // ripgrep publishes per-file .sha256 files, no SHA256SUMS.txt: must be refused.
+        assert_eq!(u.checksums, None);
+        let (tx, _rx) = mpsc::channel(1024);
+        let err = download(&source, &u, &scratch_dir(), tx).await.unwrap_err();
+        assert!(err.to_string().contains(CHECKSUMS));
     }
 }

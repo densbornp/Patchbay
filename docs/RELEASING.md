@@ -52,8 +52,10 @@ run time: `PATCHBAY_UPDATE_TOKEN=github_pat_… cargo run -p patchbay`.
 ### How the app updates itself
 
 `patchbay-core/src/update.rs` lists the releases, picks the newest one above the
-running version and the package that matches how Patchbay was installed, downloads it,
-checks it against `SHA256SUMS.txt`, installs it and starts the new version:
+running version and the package that matches how Patchbay was installed, downloads it
+into the user's cache directory (the AppImage: next to the old one), checks it against
+`SHA256SUMS.txt`, installs it and starts the new version. A release without
+`SHA256SUMS.txt` is refused, so never publish one without it:
 
 | Installed as | Detected by | Installed with |
 |---|---|---|
