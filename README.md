@@ -44,13 +44,14 @@ Open **Settings** (sliders icon next to the logo, or `Ctrl+,`) to pick a theme, 
 colour and the interface size. Changes are previewed live and saved to the config file.
 
 - **System** (default) follows the OS light/dark setting with the Patchbay Light/Dark themes.
-- **Patchbay Light** / **Patchbay Dark**, plus iced's built-in themes (Dracula, Nord,
+- **Patchbay Light** / **Patchbay Dark**, **Neon Cyberpunk** (dark, neon yellow, cyan and red)
+  and **Pocket Adventure** (red, white and black), plus iced's built-in themes (Dracula, Nord,
   Solarized, Gruvbox, Catppuccin, Tokyo Night, Kanagawa, Moonfly, Nightfly, Oxocarbon, Ferra …).
 - The accent colour (buttons, selection, progress) can be overridden for any theme.
 
 ```toml
 [appearance]
-theme = "system"      # or "patchbay-light", "patchbay-dark", "Tokyo Night", ...
+theme = "system"      # or "patchbay-light", "neon-cyberpunk", "pocket-adventure", "Tokyo Night", ...
 accent = "teal"       # optional: indigo, blue, teal, green, amber, orange, rose, violet
 scale = 1.0           # 0.9 compact, 1.0 normal, 1.15 large
 ```

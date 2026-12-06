@@ -1,5 +1,5 @@
-//! Themes: Patchbay's own light/dark palettes, all of iced's built-in themes,
-//! "follow system", and an optional accent colour on top of any of them.
+//! Themes: Patchbay's own palettes, all of iced's built-in themes, "follow system",
+//! and an optional accent colour on top of any of them.
 
 use iced::theme::{Mode, Palette};
 use iced::{Color, Theme, color};
@@ -13,18 +13,16 @@ pub struct ThemeOption {
 
 impl std::fmt::Display for ThemeOption {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self.id.as_str() {
-            "system" => "Follow system (Patchbay Light / Dark)",
-            "patchbay-light" => "Patchbay Light",
-            "patchbay-dark" => "Patchbay Dark",
-            other => other,
-        })
+        if self.id == "system" {
+            return f.write_str("Follow system (Patchbay Light / Dark)");
+        }
+        f.write_str(own(&self.id).map_or(self.id.as_str(), |(_, label, _)| label))
     }
 }
 
 pub fn options() -> Vec<ThemeOption> {
-    ["system", "patchbay-light", "patchbay-dark"]
-        .into_iter()
+    std::iter::once("system")
+        .chain(OWN.iter().map(|(id, ..)| *id))
         .map(String::from)
         .chain(Theme::ALL.iter().map(|t| t.to_string()))
         .map(|id| ThemeOption { id })
@@ -49,6 +47,39 @@ pub const PATCHBAY_DARK: Palette = Palette {
     danger: color!(0xf85149),
 };
 
+/// Cyberpunk HUD: near-black with neon yellow (main), cyan and red.
+pub const NEON_CYBERPUNK: Palette = Palette {
+    background: color!(0x0b0a0f),
+    text: color!(0xdaf8ff),
+    primary: color!(0xfcee0a),
+    success: color!(0x00f0ff),
+    warning: color!(0xff9e1b),
+    danger: color!(0xff003c),
+};
+
+/// Red, white and black like a monster-catching ball. Danger is a darker crimson so
+/// it stays apart from the red main colour.
+pub const POCKET_ADVENTURE: Palette = Palette {
+    background: color!(0xf1f1f1),
+    text: color!(0x141414),
+    primary: color!(0xe3000b),
+    success: color!(0x1f8a3b),
+    warning: color!(0xc77700),
+    danger: color!(0x8c0a1e),
+};
+
+/// Patchbay's own themes (id, label, palette), listed before iced's built-in ones.
+pub const OWN: &[(&str, &str, Palette)] = &[
+    ("patchbay-light", "Patchbay Light", PATCHBAY_LIGHT),
+    ("patchbay-dark", "Patchbay Dark", PATCHBAY_DARK),
+    ("neon-cyberpunk", "Neon Cyberpunk", NEON_CYBERPUNK),
+    ("pocket-adventure", "Pocket Adventure", POCKET_ADVENTURE),
+];
+
+fn own(id: &str) -> Option<&'static (&'static str, &'static str, Palette)> {
+    OWN.iter().find(|(i, ..)| *i == id)
+}
+
 /// Accent colours offered in the settings (id, label, colour).
 pub const ACCENTS: &[(&str, &str, Color)] = &[
     ("indigo", "Indigo", color!(0x6366f1)),
@@ -71,8 +102,10 @@ pub fn accent(id: &str) -> Option<Color> {
 /// The theme to draw with, given the user's choice and the OS mode.
 pub fn resolve(appearance: &Appearance, system: Mode) -> Theme {
     let (name, mut palette) = match appearance.theme.as_str() {
-        "patchbay-light" => ("Patchbay Light".to_string(), PATCHBAY_LIGHT),
-        "patchbay-dark" => ("Patchbay Dark".to_string(), PATCHBAY_DARK),
+        id if own(id).is_some() => {
+            let (_, label, palette) = own(id).expect("checked");
+            (label.to_string(), *palette)
+        }
         "system" | "" => match system {
             Mode::Dark => ("Patchbay Dark".to_string(), PATCHBAY_DARK),
             _ => ("Patchbay Light".to_string(), PATCHBAY_LIGHT),
@@ -114,6 +147,28 @@ mod tests {
             t.palette().background,
             Theme::TokyoNight.palette().background
         );
+    }
+
+    #[test]
+    fn own_themes_by_id() {
+        let theme = |id: &str| {
+            resolve(
+                &Appearance {
+                    theme: id.into(),
+                    ..Default::default()
+                },
+                Mode::Light,
+            )
+        };
+        let cyber = theme("neon-cyberpunk");
+        assert!(cyber.extended_palette().is_dark);
+        assert_eq!(cyber.palette().primary, NEON_CYBERPUNK.primary);
+        let pocket = theme("pocket-adventure");
+        assert!(!pocket.extended_palette().is_dark);
+        assert_eq!(pocket.palette().background, POCKET_ADVENTURE.background);
+        let labels: Vec<_> = options().iter().map(ToString::to_string).collect();
+        assert!(labels.contains(&"Neon Cyberpunk".to_string()));
+        assert!(labels.contains(&"Pocket Adventure".to_string()));
     }
 
     #[test]

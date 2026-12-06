@@ -4,6 +4,12 @@ User-facing changes per version. The section of a version becomes the text of it
 GitHub release and is shown in the app's "Update available" dialog, so write it for
 users. Markdown works (headings, lists, **bold**, `code`, links).
 
+## Unreleased
+
+### Added
+- Two new themes: **Neon Cyberpunk** (dark, neon yellow, cyan and red) and
+  **Pocket Adventure** (red, white and black). Pick them in Settings → Theme.
+
 ## 1.0.0 - 2026-12-06
 
 ### Added
