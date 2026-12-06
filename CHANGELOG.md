@@ -4,6 +4,15 @@ User-facing changes per version. The section of a version becomes the text of it
 GitHub release and is shown in the app's "Update available" dialog, so write it for
 users. Markdown works (headings, lists, **bold**, `code`, links).
 
+## 1.1.1 - 2026-12-06
+
+### Security
+- Updates are now downloaded into your own cache folder instead of a shared
+  temporary folder. On Linux computers with several user accounts, another user
+  could otherwise have swapped the package before it was installed as root.
+- An update whose download can't be verified (no checksum file in the release) is
+  now refused instead of installed. The dialog links to the release page instead.
+
 ## 1.1.0 - 2026-12-06
 
 ### Added
