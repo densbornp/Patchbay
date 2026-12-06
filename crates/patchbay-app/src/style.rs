@@ -178,9 +178,20 @@ pub fn terminal(theme: &Theme) -> container::Style {
     }
 }
 
-pub fn terminal_stderr(_: &Theme) -> text::Style {
-    text::Style {
-        color: Some(Color::from_rgb8(0xff, 0x8a, 0x80)),
+/// Colour of stderr lines in the terminal.
+pub const TERMINAL_STDERR: Color = Color::from_rgb8(0xff, 0x8a, 0x80);
+
+/// Selectable output text inside the terminal container.
+pub fn terminal_text(
+    theme: &Theme,
+    _: iced::widget::text_editor::Status,
+) -> iced::widget::text_editor::Style {
+    iced::widget::text_editor::Style {
+        background: Color::TRANSPARENT.into(),
+        border: Border::default(),
+        placeholder: Color::from_rgb8(0x8b, 0x93, 0xa1),
+        value: Color::from_rgb8(0xd8, 0xdc, 0xe3),
+        selection: alpha(theme.palette().primary, 0.4),
     }
 }
 

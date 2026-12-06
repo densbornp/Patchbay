@@ -8,6 +8,7 @@ mod forms;
 mod icons;
 mod message;
 mod style;
+mod terminal;
 mod theme;
 mod update;
 mod views;

@@ -19,11 +19,14 @@ use uuid::Uuid;
 
 use crate::forms::{CommandForm, ServerForm, SettingsForm, TestState};
 use crate::message::{CommandFormMsg, Message, NewSecrets, ServerFormMsg, SettingsMsg};
+use crate::terminal::TerminalText;
 use crate::update::{self, Available, CheckState, Phase};
 use crate::views;
 
 /// Output lines kept per server; older lines are dropped to keep the UI fast.
 const MAX_LINES: usize = 5_000;
+/// Lines allowed above [`MAX_LINES`] before trimming.
+const TRIM_CHUNK: usize = 500;
 
 /// Whole GUI state (Elm architecture: state -> view, message -> update).
 #[derive(Default)]
@@ -135,6 +138,22 @@ pub struct ServerRun {
     pub phase: RunPhase,
     pub lines: Vec<OutputLine>,
     pub dropped: usize,
+    /// The same lines as selectable text for the terminal view.
+    pub text: TerminalText,
+}
+
+impl ServerRun {
+    fn push(&mut self, line: OutputLine) {
+        self.text.push(&line);
+        self.lines.push(line);
+        // Trim in chunks: rebuilding the text drops the selection, so not per line.
+        if self.lines.len() > MAX_LINES + TRIM_CHUNK {
+            let excess = self.lines.len() - MAX_LINES;
+            self.lines.drain(..excess);
+            self.dropped += excess;
+            self.text = TerminalText::from_lines(&self.lines);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -228,6 +247,7 @@ impl JobView {
                         s.id,
                         ServerRun {
                             phase,
+                            text: TerminalText::from_lines(&s.output),
                             lines: s.output,
                             dropped: s.dropped,
                         },
@@ -690,6 +710,16 @@ impl App {
                 return self.follow_output();
             }
             Message::FollowOutput => return self.follow_output(),
+            Message::TerminalAction(server, action) => {
+                if let Some(run) = self.job.as_mut().and_then(|j| j.runs.get_mut(&server)) {
+                    run.text.perform(action);
+                    // Selecting text stops following, so new output doesn't scroll it
+                    // away; "Follow output" clears the selection and resumes.
+                    if run.text.has_selection() {
+                        self.output_paused = true;
+                    }
+                }
+            }
             Message::TerminalScrolled(viewport) => return self.on_terminal_scroll(viewport),
             Message::ToggleOtherCommands => self.hide_other_commands = !self.hide_other_commands,
             Message::CancelJob => {
@@ -880,6 +910,11 @@ impl App {
     /// relative offset of 100 %, so the view stays at the bottom while output grows.
     fn follow_output(&mut self) -> Task<Message> {
         self.output_paused = false;
+        if let Some(job) = self.job.as_mut() {
+            for run in job.runs.values_mut() {
+                run.text.clear_selection();
+            }
+        }
         self.terminal_viewport = None;
         iced::widget::operation::snap_to_end(terminal_id())
     }
@@ -998,12 +1033,7 @@ impl App {
             ExecEvent::Connecting { .. } => run.phase = RunPhase::Connecting,
             ExecEvent::Started { .. } => run.phase = RunPhase::Running,
             ExecEvent::Output { line, .. } => {
-                run.lines.push(line);
-                if run.lines.len() > MAX_LINES {
-                    let excess = run.lines.len() - MAX_LINES;
-                    run.lines.drain(..excess);
-                    run.dropped += excess;
-                }
+                run.push(line);
                 if job.tab == Tab::Server(server) && !self.output_paused {
                     return iced::widget::operation::snap_to_end(terminal_id());
                 }

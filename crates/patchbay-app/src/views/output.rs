@@ -1,15 +1,18 @@
 //! Right panel: current job – header with progress, tabs, summary or terminal.
 
-use iced::widget::{Text, button, column, container, progress_bar, row, scrollable, stack, text};
+use iced::widget::{
+    button, column, container, progress_bar, row, scrollable, stack, text, text_editor,
+};
 use iced::{Alignment, Color, Element, Font, Length, Theme};
 use patchbay_core::exec::RunStatus;
-use patchbay_core::ssh::OutputLine;
 
 use super::ui::{self, BOLD};
 use crate::app::{App, JobView, RunPhase, ServerRun, Tab};
 use crate::icons::{Icon, tinted};
 use crate::message::Message;
 use crate::style;
+use crate::terminal::StderrHighlighter;
+use uuid::Uuid;
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let mut pane = column![].spacing(12);
@@ -278,7 +281,7 @@ fn body(job: &JobView, paused: bool) -> Element<'_, Message> {
     match job.tab {
         Tab::Summary => summary(job),
         Tab::Server(id) => match job.runs.get(&id) {
-            Some(run) => terminal(run, paused),
+            Some(run) => terminal(id, run, paused),
             None => text("").into(),
         },
     }
@@ -386,8 +389,8 @@ fn status_detail(phase: &RunPhase) -> Option<String> {
     }
 }
 
-fn terminal(run: &ServerRun, paused: bool) -> Element<'_, Message> {
-    let mut lines = column![].spacing(1);
+fn terminal(server: Uuid, run: &ServerRun, paused: bool) -> Element<'_, Message> {
+    let mut lines = column![].spacing(4).padding([12, 14]);
     if run.dropped > 0 {
         lines = lines.push(
             text(format!("… {} earlier lines dropped", run.dropped))
@@ -395,13 +398,6 @@ fn terminal(run: &ServerRun, paused: bool) -> Element<'_, Message> {
                 .size(12)
                 .style(style::terminal_dim),
         );
-    }
-    for line in &run.lines {
-        let t: Text<'_> = match line {
-            OutputLine::Stdout(s) => text(s.as_str()),
-            OutputLine::Stderr(s) => text(s.as_str()).style(style::terminal_stderr),
-        };
-        lines = lines.push(t.font(Font::MONOSPACE).size(13));
     }
     if run.lines.is_empty() {
         lines = lines.push(
@@ -415,16 +411,47 @@ fn terminal(run: &ServerRun, paused: bool) -> Element<'_, Message> {
             .size(13)
             .style(style::terminal_dim),
         );
+    } else {
+        // Read-only editor: text can be selected and copied (Ctrl+C), not changed.
+        lines = lines.push(
+            text_editor(&run.text.content)
+                .on_action(move |a| Message::TerminalAction(server, a))
+                .font(Font::MONOSPACE)
+                .size(13)
+                .padding(0)
+                .style(style::terminal_text)
+                .highlight_with::<StderrHighlighter>(run.text.stderr.clone(), |_, _| {
+                    iced::advanced::text::highlighter::Format {
+                        color: Some(style::TERMINAL_STDERR),
+                        font: None,
+                    }
+                }),
+        );
     }
 
-    let mut col = column![row![status_badge(&run.phase)]].spacing(10);
+    let toolbar = row![
+        status_badge(&run.phase),
+        ui::hspace(),
+        ui::muted("Select text to copy part of it").size(12),
+        ui::labeled(
+            Icon::Copy,
+            "Copy all",
+            style::secondary,
+            (!run.lines.is_empty()).then_some(Message::CopyOutput),
+        )
+        .padding([4, 10]),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+
+    let mut col = column![toolbar].spacing(10);
     if let Some(detail) = status_detail(&run.phase) {
         col = col.push(ui::banner(Icon::Alert, detail, |t: &Theme| {
             t.palette().danger
         }));
     }
     let scroll = container(
-        scrollable(lines.padding([12, 14]).width(Length::Fill))
+        scrollable(lines.width(Length::Fill))
             .id(crate::app::terminal_id())
             .on_scroll(Message::TerminalScrolled)
             .direction(scrollable::Direction::Vertical(

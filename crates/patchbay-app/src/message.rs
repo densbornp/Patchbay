@@ -32,6 +32,8 @@ pub enum Message {
     ShowTab(Tab),
     /// The output terminal was scrolled (by the user or because output arrived).
     TerminalScrolled(iced::widget::scrollable::Viewport),
+    /// Selecting / clicking in a server's output (edits are ignored).
+    TerminalAction(Uuid, text_editor::Action),
     /// Jump to the newest output and keep following it.
     FollowOutput,
     /// Show/hide the commands that don't apply to the current servers.
