@@ -58,6 +58,8 @@ pub struct App {
     /// Last terminal viewport (offset from top, content height), to tell a user
     /// scroll apart from content that grew.
     pub terminal_viewport: Option<(f32, f32)>,
+    /// Open terminal context menu: its top-left corner in window coordinates.
+    pub terminal_menu: Option<iced::Point>,
     /// Collapse the "Other commands" section (commands for other tags).
     pub hide_other_commands: bool,
     /// How this copy was installed (decides which package an update downloads).
@@ -409,6 +411,15 @@ impl App {
             .collect()
     }
 
+    /// The server run shown in the terminal (a server tab is open).
+    pub fn shown_run(&self) -> Option<&ServerRun> {
+        let job = self.job.as_ref()?;
+        match job.tab {
+            Tab::Server(id) => job.runs.get(&id),
+            Tab::Summary => None,
+        }
+    }
+
     pub fn is_busy(&self) -> bool {
         self.job.as_ref().is_some_and(JobView::is_active)
     }
@@ -465,7 +476,8 @@ impl App {
                 }
             }
             Message::EditServer(id) => {
-                let remember = self.secrets.keyring_available();
+                // Saving to the keyring is opt-in.
+                let remember = false;
                 let form = match id.and_then(|id| self.server(id)) {
                     Some(s) => ServerForm::edit(s, remember),
                     None => ServerForm::new(remember),
@@ -519,6 +531,7 @@ impl App {
             }
             Message::HistoryOpened(Err(e)) => self.error = Some(format!("History: {e}")),
             Message::CopyOutput => {
+                self.terminal_menu = None;
                 if let Some(text) = self.output_text() {
                     self.notice = Some("Output copied to the clipboard.".into());
                     return iced::clipboard::write(text);
@@ -833,6 +846,7 @@ impl App {
                 }
             }
             Message::ShowTab(tab) => {
+                self.terminal_menu = None;
                 if let Some(job) = &mut self.job {
                     job.tab = tab;
                 }
@@ -842,14 +856,27 @@ impl App {
             Message::TerminalAction(server, action) => {
                 if let Some(run) = self.job.as_mut().and_then(|j| j.runs.get_mut(&server)) {
                     run.text.perform(action);
-                    // Selecting text stops following, so new output doesn't scroll it
-                    // away; "Follow output" clears the selection and resumes.
-                    if run.text.has_selection() {
-                        self.output_paused = true;
-                    }
                 }
             }
             Message::TerminalScrolled(viewport) => return self.on_terminal_scroll(viewport),
+            Message::TerminalMenu(at, bounds) => {
+                self.terminal_menu = Some(crate::terminal::menu_position(at, bounds));
+            }
+            Message::CloseTerminalMenu => self.terminal_menu = None,
+            Message::CopySelection => {
+                self.terminal_menu = None;
+                if let Some(text) = self.shown_run().and_then(|r| r.text.content.selection()) {
+                    return iced::clipboard::write(text);
+                }
+            }
+            Message::CloseJob => {
+                if !self.is_busy() {
+                    self.job = None;
+                    self.terminal_menu = None;
+                    self.output_paused = false;
+                    self.terminal_viewport = None;
+                }
+            }
             Message::ToggleOtherCommands => self.hide_other_commands = !self.hide_other_commands,
             Message::CancelJob => {
                 if self.is_busy() {
@@ -1039,11 +1066,6 @@ impl App {
     /// relative offset of 100 %, so the view stays at the bottom while output grows.
     fn follow_output(&mut self) -> Task<Message> {
         self.output_paused = false;
-        if let Some(job) = self.job.as_mut() {
-            for run in job.runs.values_mut() {
-                run.text.clear_selection();
-            }
-        }
         self.terminal_viewport = None;
         iced::widget::operation::snap_to_end(terminal_id())
     }
@@ -1198,7 +1220,7 @@ impl App {
             kind,
             input: String::new(),
             retry,
-            remember: self.secrets.keyring_available(),
+            remember: false,
         };
         match status {
             RunStatus::HostKeyUnknown { fingerprint, key } => Some(Dialog::HostKey {
@@ -1526,6 +1548,9 @@ impl App {
             (Shortcut::Copy, None) => self.update(Message::CopyOutput),
             (Shortcut::Export, None) => self.update(Message::ExportOutput),
             (Shortcut::Settings, None) => self.update(Message::OpenSettings),
+            (Shortcut::Escape, None) if self.terminal_menu.is_some() => {
+                self.update(Message::CloseTerminalMenu)
+            }
             (Shortcut::Escape, None) if self.is_busy() => self.update(Message::CancelJob),
             _ => Task::none(),
         }
@@ -1559,9 +1584,10 @@ impl App {
         .width(iced::Length::Fill)
         .height(iced::Length::Fill)
         .style(crate::style::app_background);
-        match &self.dialog {
-            Some(dialog) => views::dialog::modal(main, views::dialog::view(self, dialog)),
-            None => main.into(),
+        match (&self.dialog, self.terminal_menu) {
+            (Some(dialog), _) => views::dialog::modal(main, views::dialog::view(self, dialog)),
+            (None, Some(at)) => views::output::with_context_menu(self, main, at),
+            (None, None) => main.into(),
         }
     }
 }
@@ -1714,6 +1740,75 @@ mod import_tests {
         assert_eq!(names, ["Uptime", "Disk"]);
         assert!(app.dialog.is_none());
         assert_eq!(app.notice.as_deref(), Some("Imported 1 command."));
+    }
+}
+
+#[cfg(test)]
+mod pane_tests {
+    use super::*;
+    use patchbay_core::history::{JobRecord, ServerRecord};
+
+    fn finished_job() -> JobView {
+        let server = Uuid::new_v4();
+        JobView::from_record(JobRecord {
+            id: JobId::new_v4(),
+            started_at: Utc::now(),
+            command_id: Uuid::new_v4(),
+            command_name: "Uptime".into(),
+            script: "uptime".into(),
+            sudo: false,
+            servers: vec![ServerRecord {
+                id: server,
+                name: "web".into(),
+                host: "web".into(),
+                status: Some(RunStatus::Success),
+                duration: Duration::from_secs(1),
+                dropped: 0,
+                output: vec![OutputLine::Stdout("up 3 days".into())],
+            }],
+        })
+    }
+
+    #[test]
+    fn close_job_clears_the_pane_unless_it_runs() {
+        let mut app = App {
+            job: Some(finished_job()),
+            terminal_menu: Some(iced::Point::ORIGIN),
+            ..App::default()
+        };
+        let _ = app.update(Message::CloseJob);
+        assert!(app.job.is_none() && app.terminal_menu.is_none());
+
+        let mut running = finished_job();
+        for run in running.runs.values_mut() {
+            run.phase = RunPhase::Running;
+        }
+        app.job = Some(running);
+        let _ = app.update(Message::CloseJob);
+        assert!(app.job.is_some(), "a running job stays visible");
+    }
+
+    #[test]
+    fn keyring_is_opt_in() {
+        let mut app = App::default();
+        let _ = app.update(Message::EditServer(None));
+        assert!(matches!(&app.dialog, Some(Dialog::ServerForm(f)) if !f.remember));
+    }
+
+    #[test]
+    fn selecting_text_does_not_pause_following() {
+        let job = finished_job();
+        let server = job.servers[0];
+        let mut app = App {
+            job: Some(job),
+            ..App::default()
+        };
+        let _ = app.update(Message::TerminalAction(
+            server,
+            iced::widget::text_editor::Action::SelectAll,
+        ));
+        assert!(app.shown_run().is_some_and(|r| r.text.has_selection()));
+        assert!(!app.output_paused);
     }
 }
 

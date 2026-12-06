@@ -66,13 +66,6 @@ impl TerminalText {
         }
     }
 
-    /// Drops the selection (the cursor goes to the end).
-    pub fn clear_selection(&mut self) {
-        if self.has_selection() {
-            self.content.perform(Action::Move(Motion::DocumentEnd));
-        }
-    }
-
     pub fn has_selection(&self) -> bool {
         self.content.cursor().selection.is_some()
     }
@@ -138,6 +131,177 @@ impl Highlighter for StderrHighlighter {
     }
 }
 
+/// Wraps the terminal and reports right clicks with the pointer position and the
+/// terminal's bounds (both in window coordinates), for the context menu.
+pub struct RightClick<'a, Message> {
+    content: iced::Element<'a, Message>,
+    on_press: Box<dyn Fn(iced::Point, iced::Rectangle) -> Message + 'a>,
+}
+
+impl<'a, Message> RightClick<'a, Message> {
+    pub fn new(
+        content: impl Into<iced::Element<'a, Message>>,
+        on_press: impl Fn(iced::Point, iced::Rectangle) -> Message + 'a,
+    ) -> Self {
+        Self {
+            content: content.into(),
+            on_press: Box::new(on_press),
+        }
+    }
+}
+
+mod right_click {
+    use iced::advanced::widget::{Operation, Tree};
+    use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer};
+    use iced::{Event, Length, Rectangle, Size, Theme, Vector};
+
+    use super::RightClick;
+
+    impl<Message> Widget<Message, Theme, iced::Renderer> for RightClick<'_, Message> {
+        fn children(&self) -> Vec<Tree> {
+            vec![Tree::new(&self.content)]
+        }
+
+        fn diff(&self, tree: &mut Tree) {
+            tree.diff_children(std::slice::from_ref(&self.content));
+        }
+
+        fn size(&self) -> Size<Length> {
+            self.content.as_widget().size()
+        }
+
+        fn layout(
+            &mut self,
+            tree: &mut Tree,
+            renderer: &iced::Renderer,
+            limits: &layout::Limits,
+        ) -> layout::Node {
+            self.content
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, limits)
+        }
+
+        fn operate(
+            &mut self,
+            tree: &mut Tree,
+            layout: Layout<'_>,
+            renderer: &iced::Renderer,
+            operation: &mut dyn Operation,
+        ) {
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                layout,
+                renderer,
+                operation,
+            );
+        }
+
+        fn update(
+            &mut self,
+            tree: &mut Tree,
+            event: &Event,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            renderer: &iced::Renderer,
+            clipboard: &mut dyn Clipboard,
+            shell: &mut Shell<'_, Message>,
+            viewport: &Rectangle,
+        ) {
+            self.content.as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+            if shell.is_event_captured() {
+                return;
+            }
+            if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) = event
+                && let Some(at) = cursor.position_over(layout.bounds())
+            {
+                shell.publish((self.on_press)(at, layout.bounds()));
+                shell.capture_event();
+            }
+        }
+
+        fn mouse_interaction(
+            &self,
+            tree: &Tree,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            viewport: &Rectangle,
+            renderer: &iced::Renderer,
+        ) -> mouse::Interaction {
+            self.content.as_widget().mouse_interaction(
+                &tree.children[0],
+                layout,
+                cursor,
+                viewport,
+                renderer,
+            )
+        }
+
+        fn draw(
+            &self,
+            tree: &Tree,
+            renderer: &mut iced::Renderer,
+            theme: &Theme,
+            style: &renderer::Style,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            viewport: &Rectangle,
+        ) {
+            self.content.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                layout,
+                cursor,
+                viewport,
+            );
+        }
+
+        fn overlay<'b>(
+            &'b mut self,
+            tree: &'b mut Tree,
+            layout: Layout<'b>,
+            renderer: &iced::Renderer,
+            viewport: &Rectangle,
+            translation: Vector,
+        ) -> Option<overlay::Element<'b, Message, Theme, iced::Renderer>> {
+            self.content.as_widget_mut().overlay(
+                &mut tree.children[0],
+                layout,
+                renderer,
+                viewport,
+                translation,
+            )
+        }
+    }
+
+    impl<'a, Message: 'a> From<RightClick<'a, Message>> for iced::Element<'a, Message> {
+        fn from(w: RightClick<'a, Message>) -> Self {
+            iced::Element::new(w)
+        }
+    }
+}
+
+/// Size of the terminal context menu, to keep it inside the terminal.
+pub const MENU_SIZE: iced::Size = iced::Size::new(190.0, 84.0);
+
+/// Top-left corner for the context menu: at the pointer, moved left/up when it would
+/// stick out of the terminal.
+pub fn menu_position(at: iced::Point, bounds: iced::Rectangle) -> iced::Point {
+    let x = at.x.min(bounds.x + bounds.width - MENU_SIZE.width - 6.0);
+    let y = at.y.min(bounds.y + bounds.height - MENU_SIZE.height - 6.0);
+    iced::Point::new(x.max(bounds.x), y.max(bounds.y))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,8 +336,6 @@ mod tests {
         assert_eq!(t.content.selection(), before);
         assert_eq!(t.content.text().trim_end(), "hello world\nsecond\nthird");
         assert!(t.has_selection());
-        t.clear_selection();
-        assert!(!t.has_selection());
     }
 
     #[test]
@@ -183,6 +345,16 @@ mod tests {
         t.perform(Action::Edit(Edit::Delete));
         t.perform(Action::Edit(Edit::Insert('x')));
         assert_eq!(t.content.text().trim_end(), "keep me");
+    }
+
+    #[test]
+    fn menu_stays_inside_the_terminal() {
+        let bounds =
+            iced::Rectangle::new(iced::Point::new(100.0, 50.0), iced::Size::new(400.0, 300.0));
+        let p = |x, y| menu_position(iced::Point::new(x, y), bounds);
+        assert_eq!(p(150.0, 80.0), iced::Point::new(150.0, 80.0));
+        let corner = p(495.0, 345.0);
+        assert!(corner.x + MENU_SIZE.width <= 500.0 && corner.y + MENU_SIZE.height <= 350.0);
     }
 
     #[test]

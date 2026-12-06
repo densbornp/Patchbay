@@ -11,7 +11,7 @@ use crate::app::{App, JobView, RunPhase, ServerRun, Tab};
 use crate::icons::{Icon, tinted};
 use crate::message::Message;
 use crate::style;
-use crate::terminal::StderrHighlighter;
+use crate::terminal::{MENU_SIZE, RightClick, StderrHighlighter};
 use uuid::Uuid;
 
 pub fn view(app: &App) -> Element<'_, Message> {
@@ -190,6 +190,15 @@ fn header(job: &JobView) -> Element<'_, Message> {
             Icon::History,
             "History  (Ctrl+H)",
             Some(Message::ShowHistory)
+        ),
+        ui::icon_button(
+            Icon::Close,
+            if job.is_active() {
+                "Close (once it has finished)"
+            } else {
+                "Close"
+            },
+            (!job.is_active()).then_some(Message::CloseJob)
         ),
     ]
     .spacing(6)
@@ -450,22 +459,25 @@ fn terminal(server: Uuid, run: &ServerRun, paused: bool) -> Element<'_, Message>
             t.palette().danger
         }));
     }
-    let scroll = container(
-        scrollable(lines.width(Length::Fill))
-            .id(crate::app::terminal_id())
-            .on_scroll(Message::TerminalScrolled)
-            .direction(scrollable::Direction::Vertical(
-                scrollable::Scrollbar::new()
-                    .width(6)
-                    .scroller_width(6)
-                    .margin(3),
-            ))
-            .style(style::terminal_scrollbar)
-            .height(Length::Fill)
-            .width(Length::Fill),
-    )
-    .height(Length::Fill)
-    .style(style::terminal);
+    let scroll = RightClick::new(
+        container(
+            scrollable(lines.width(Length::Fill))
+                .id(crate::app::terminal_id())
+                .on_scroll(Message::TerminalScrolled)
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new()
+                        .width(6)
+                        .scroller_width(6)
+                        .margin(3),
+                ))
+                .style(style::terminal_scrollbar)
+                .height(Length::Fill)
+                .width(Length::Fill),
+        )
+        .height(Length::Fill)
+        .style(style::terminal),
+        Message::TerminalMenu,
+    );
 
     // While the user reads older output, offer a way back to the live end.
     let terminal: Element<'_, Message> = if paused {
@@ -486,4 +498,64 @@ fn terminal(server: Uuid, run: &ServerRun, paused: bool) -> Element<'_, Message>
         scroll.into()
     };
     col.push(terminal).into()
+}
+
+/// The terminal's right-click menu on top of the whole window; a click anywhere else
+/// closes it.
+pub fn with_context_menu<'a>(
+    app: &'a App,
+    base: impl Into<Element<'a, Message>>,
+    at: iced::Point,
+) -> Element<'a, Message> {
+    let has_selection = app.shown_run().is_some_and(|r| r.text.has_selection());
+    let has_output = app.shown_run().is_some_and(|r| !r.lines.is_empty());
+    let item = |i: Icon, label: &'a str, keys: &'a str, on: Option<Message>| {
+        button(
+            row![
+                crate::icons::icon(i, 14.0),
+                text(label).size(13).width(Length::Fill),
+                ui::muted(keys).size(11),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([6, 10])
+        .width(Length::Fill)
+        .style(style::ghost)
+        .on_press_maybe(on)
+    };
+    let menu = container(
+        column![
+            item(
+                Icon::Copy,
+                "Copy",
+                "Ctrl+C",
+                has_selection.then_some(Message::CopySelection)
+            ),
+            item(
+                Icon::Copy,
+                "Copy all",
+                "Ctrl+Shift+C",
+                has_output.then_some(Message::CopyOutput)
+            ),
+        ]
+        .spacing(2),
+    )
+    .padding(4)
+    .width(MENU_SIZE.width)
+    .style(style::dialog);
+
+    let dismiss = iced::widget::mouse_area(
+        container(iced::widget::Space::new())
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .on_press(Message::CloseTerminalMenu)
+    .on_right_press(Message::CloseTerminalMenu);
+    let placed = container(iced::widget::opaque(menu)).padding(iced::Padding {
+        top: at.y,
+        left: at.x,
+        ..iced::Padding::ZERO
+    });
+    stack![base.into(), dismiss, placed].into()
 }

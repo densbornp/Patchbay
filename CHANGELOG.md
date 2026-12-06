@@ -4,6 +4,19 @@ User-facing changes per version. The section of a version becomes the text of it
 GitHub release and is shown in the app's "Update available" dialog, so write it for
 users. Markdown works (headings, lists, **bold**, `code`, links).
 
+## Unreleased
+
+### Added
+- Right-click in the output for **Copy** (the selection) and **Copy all**.
+- A close button (✕) in the job header clears the right pane once the command has
+  finished or when viewing a job from the history.
+
+### Changed
+- "Follow output" only appears after you scroll up, no longer when you select text.
+- "Remember in the system keyring" is now unchecked by default.
+- The Debian example command for new users is now
+  `apt-get update && apt-get upgrade -y && apt-get autoremove -y`.
+
 ## 0.3.0 - 2026-12-06
 
 ### Added

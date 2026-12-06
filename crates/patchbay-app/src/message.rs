@@ -35,6 +35,13 @@ pub enum Message {
     TerminalScrolled(iced::widget::scrollable::Viewport),
     /// Selecting / clicking in a server's output (edits are ignored).
     TerminalAction(Uuid, text_editor::Action),
+    /// Right click in the terminal: pointer and terminal bounds (window coordinates).
+    TerminalMenu(iced::Point, iced::Rectangle),
+    CloseTerminalMenu,
+    /// Copy the selected output text (context menu).
+    CopySelection,
+    /// Close the job shown on the right (finished or from history).
+    CloseJob,
     /// Jump to the newest output and keep following it.
     FollowOutput,
     /// Show/hide the commands that don't apply to the current servers.

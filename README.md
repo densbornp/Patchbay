@@ -90,7 +90,7 @@ PATCHBAY_CONFIG=target/dev-sshd/patchbay.toml cargo run -p patchbay
 ```
 
 For UI work, the `screenshot` feature renders a scene to a PNG and exits
-(scenes: `main`, `run`, `terminal`, `follow`, `paused`, `other`, `confirm`, `settings`, `server`, `command`, `history`, `update`, `badge`, `downloading`, `update-settings`, `changelog`, `changelog-update`, `import-commands`):
+(scenes: `main`, `run`, `terminal`, `follow`, `paused`, `other`, `confirm`, `settings`, `server`, `command`, `history`, `update`, `badge`, `downloading`, `update-settings`, `changelog`, `changelog-update`, `import-commands`, `menu`):
 
 ```bash
 PATCHBAY_CONFIG=target/dev-sshd/patchbay.toml PATCHBAY_SCREENSHOT=shot.png \

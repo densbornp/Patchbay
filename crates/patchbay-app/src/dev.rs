@@ -6,7 +6,7 @@
 //! ```
 //! Scenes: `main` (default), `run`, `terminal`, `follow`, `paused`, `other`, `confirm`, `settings`, `server`, `command`, `history`,
 //! `update` (dialog), `badge` (dialog closed), `downloading`, `update-settings`,
-//! `changelog`, `changelog-update` (with a newer version found), `import-commands`.
+//! `changelog`, `changelog-update` (with a newer version found), `import-commands`, `menu` (terminal right-click menu).
 
 use std::time::Duration;
 
@@ -58,7 +58,7 @@ pub fn scene(app: &mut App) -> Task<Message> {
             };
             Task::batch([run, wait(4000)])
         }
-        "terminal" => {
+        "terminal" | "menu" => {
             let server = app.config.servers.first().map(|s| s.id);
             let slow = app
                 .config
@@ -71,6 +71,18 @@ pub fn scene(app: &mut App) -> Task<Message> {
                 (Some(c), Some(s)) => app.dev_start_job(c, vec![s]),
                 _ => Task::none(),
             };
+            if scene == "menu" {
+                let menu = Task::perform(tokio::time::sleep(Duration::from_millis(2500)), |()| {
+                    Message::TerminalMenu(
+                        iced::Point::new(1180.0, 330.0),
+                        iced::Rectangle::new(
+                            iced::Point::new(680.0, 225.0),
+                            iced::Size::new(620.0, 578.0),
+                        ),
+                    )
+                });
+                return Task::batch([run, menu, wait(3500)]);
+            }
             Task::batch([run, wait(3500)])
         }
         "follow" | "paused" => {

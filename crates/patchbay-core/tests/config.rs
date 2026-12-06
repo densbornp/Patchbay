@@ -87,7 +87,7 @@ async fn first_start_has_the_example_commands() {
         [
             (
                 "Update Debian based servers",
-                "apt update && apt upgrade -y",
+                "apt-get update && apt-get upgrade -y && apt-get autoremove -y",
                 true,
                 vec!["debian".to_string()]
             ),

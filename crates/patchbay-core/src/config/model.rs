@@ -139,7 +139,7 @@ pub fn example_commands() -> Vec<CommandTemplate> {
     vec![
         example(
             "Update Debian based servers",
-            "apt update && apt upgrade -y",
+            "apt-get update && apt-get upgrade -y && apt-get autoremove -y",
             "debian",
         ),
         example(
