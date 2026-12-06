@@ -27,7 +27,8 @@ checks by hand). If there is one, a dialog shows the version and what changed. *
 now** downloads the package that matches your install (.deb, .rpm, AppImage, MSI or
 .dmg), verifies it, installs it and restarts Patchbay; Linux packages and the MSI ask
 for your password. **Later** leaves a colourful badge in the top right corner that
-opens the dialog again. Portable copies (zip, tarball) link to the download page instead.
+opens the dialog again. Click the version at the bottom of the sidebar to see what
+changed up to the version you're running. Portable copies (zip, tarball) link to the download page instead.
 
 ## Themes
 
@@ -81,7 +82,7 @@ PATCHBAY_CONFIG=target/dev-sshd/patchbay.toml cargo run -p patchbay
 ```
 
 For UI work, the `screenshot` feature renders a scene to a PNG and exits
-(scenes: `main`, `run`, `terminal`, `follow`, `paused`, `other`, `confirm`, `settings`, `server`, `command`, `history`, `update`, `badge`, `downloading`, `update-settings`):
+(scenes: `main`, `run`, `terminal`, `follow`, `paused`, `other`, `confirm`, `settings`, `server`, `command`, `history`, `update`, `badge`, `downloading`, `update-settings`, `changelog`, `changelog-update`):
 
 ```bash
 PATCHBAY_CONFIG=target/dev-sshd/patchbay.toml PATCHBAY_SCREENSHOT=shot.png \

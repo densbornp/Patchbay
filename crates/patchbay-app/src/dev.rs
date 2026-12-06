@@ -5,7 +5,8 @@
 //!   cargo run -p patchbay --features screenshot
 //! ```
 //! Scenes: `main` (default), `run`, `terminal`, `follow`, `paused`, `other`, `confirm`, `settings`, `server`, `command`, `history`,
-//! `update` (dialog), `badge` (dialog closed), `downloading`, `update-settings`.
+//! `update` (dialog), `badge` (dialog closed), `downloading`, `update-settings`,
+//! `changelog`, `changelog-update` (with a newer version found).
 
 use std::time::Duration;
 
@@ -119,7 +120,8 @@ pub fn scene(app: &mut App) -> Task<Message> {
         }
         "command" => Task::batch([app.update(Message::EditCommand(first_cmd)), wait(800)]),
         "history" => Task::batch([app.update(Message::ShowHistory), wait(1200)]),
-        "update" | "badge" | "downloading" | "update-settings" => {
+        "changelog" => Task::batch([app.update(Message::ShowChangelog), wait(800)]),
+        "update" | "badge" | "downloading" | "update-settings" | "changelog-update" => {
             app.install = patchbay_core::update::Install::Deb;
             let _ = app.update(Message::UpdateChecked {
                 manual: false,
@@ -136,6 +138,10 @@ pub fn scene(app: &mut App) -> Task<Message> {
                             total: Some(12_582_912),
                         };
                     }
+                }
+                "changelog-update" => {
+                    let _ = app.update(Message::CloseDialog);
+                    let _ = app.update(Message::ShowChangelog);
                 }
                 "update-settings" => {
                     let _ = app.update(Message::CloseDialog);

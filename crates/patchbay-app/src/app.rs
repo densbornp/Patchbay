@@ -287,6 +287,8 @@ pub enum Dialog {
     Settings(Box<SettingsForm>),
     /// New version: notes, "Update now" (state in [`App::available`]).
     Update,
+    /// What changed up to the running version.
+    Changelog(Vec<crate::update::Notes>),
 }
 
 /// A host from ~/.ssh/config in the import dialog.
@@ -569,7 +571,15 @@ impl App {
                 self.update_check = CheckState::Checking;
                 return update::check(self.install.clone(), true);
             }
+            Message::ShowChangelog => {
+                if self.dialog.is_none() {
+                    self.dialog = Some(Dialog::Changelog(update::changelog()));
+                }
+            }
             Message::ShowUpdate => {
+                if matches!(self.dialog, Some(Dialog::Changelog(_))) {
+                    self.dialog = None;
+                }
                 if self.available.is_some() && self.dialog.is_none() {
                     self.dialog = Some(Dialog::Update);
                 }

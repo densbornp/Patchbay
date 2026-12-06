@@ -93,6 +93,8 @@ pub enum Message {
     /// Installed and the new version started: quit.
     UpdateInstalled(Result<(), String>),
     OpenUrl(String),
+    /// Version in the sidebar footer: show the changelog.
+    ShowChangelog,
 
     #[cfg(feature = "screenshot")]
     DevScene,

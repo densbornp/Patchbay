@@ -69,17 +69,29 @@ pub enum Phase {
     Failed(String),
 }
 
+impl From<&update::ReleaseNotes> for Notes {
+    fn from(n: &update::ReleaseNotes) -> Self {
+        Self {
+            version: n.version.to_string(),
+            date: n.date.clone(),
+            items: markdown::parse(&n.body).collect(),
+        }
+    }
+}
+
+/// Changelog of this build (`CHANGELOG.md`, embedded at compile time), up to the
+/// running version.
+pub fn changelog() -> Vec<Notes> {
+    const CHANGELOG: &str = include_str!("../../../CHANGELOG.md");
+    update::parse_changelog(CHANGELOG, &update::current_version())
+        .iter()
+        .map(Notes::from)
+        .collect()
+}
+
 impl Available {
     pub fn new(update: Update) -> Self {
-        let notes = update
-            .notes
-            .iter()
-            .map(|n| Notes {
-                version: n.version.to_string(),
-                date: n.date.clone(),
-                items: markdown::parse(&n.body).collect(),
-            })
-            .collect();
+        let notes = update.notes.iter().map(Notes::from).collect();
         Self {
             update,
             notes,
@@ -170,6 +182,16 @@ mod tests {
     fn embedded_token_round_trips() {
         let built_with = option_env!("PATCHBAY_UPDATE_TOKEN").unwrap_or("").trim();
         assert_eq!(embedded().unwrap_or_default(), built_with);
+    }
+
+    #[test]
+    fn embedded_changelog_has_the_running_version() {
+        let notes = changelog();
+        assert_eq!(
+            notes.first().map(|n| n.version.clone()),
+            Some(update::current_version().to_string()),
+            "CHANGELOG.md needs a section for the version in Cargo.toml"
+        );
     }
 
     #[test]

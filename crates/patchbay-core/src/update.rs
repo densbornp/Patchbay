@@ -206,6 +206,49 @@ fn release_body(r: &ApiRelease) -> String {
     }
 }
 
+/// Reads `CHANGELOG.md` (`## 0.2.0 - 2026-12-06` headings) and returns the sections
+/// up to and including `up_to`, newest first. Text before the first version and
+/// headings that aren't a version are skipped.
+pub fn parse_changelog(markdown: &str, up_to: &Version) -> Vec<ReleaseNotes> {
+    let mut notes: Vec<ReleaseNotes> = vec![];
+    let mut current: Option<ReleaseNotes> = None;
+    let finish = |n: Option<ReleaseNotes>, notes: &mut Vec<ReleaseNotes>| {
+        if let Some(mut n) = n {
+            n.body = n.body.trim().to_string();
+            notes.push(n);
+        }
+    };
+    for line in markdown.lines() {
+        if let Some(heading) = line.strip_prefix("## ") {
+            finish(current.take(), &mut notes);
+            let (version, rest) = heading
+                .trim()
+                .split_once(char::is_whitespace)
+                .unwrap_or((heading.trim(), ""));
+            let version = version.trim_matches(|c| c == '[' || c == ']');
+            let date = rest
+                .trim()
+                .trim_start_matches(['-', '–'])
+                .split_whitespace()
+                .next()
+                .filter(|d| d.len() == 10 && d.chars().next().is_some_and(|c| c.is_ascii_digit()))
+                .map(str::to_string);
+            current = Version::parse(version).ok().map(|version| ReleaseNotes {
+                version,
+                date,
+                body: String::new(),
+            });
+        } else if let Some(n) = &mut current {
+            n.body.push_str(line);
+            n.body.push('\n');
+        }
+    }
+    finish(current, &mut notes);
+    notes.retain(|n| n.version <= *up_to);
+    notes.sort_by(|a, b| b.version.cmp(&a.version));
+    notes
+}
+
 /// How the running copy of Patchbay was installed, which decides the package to fetch.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Install {
@@ -668,6 +711,20 @@ mod tests {
         assert_eq!(pick(Install::Msi { exe: "x".into() }), Some(names[4]));
         assert_eq!(pick(Install::MacApp("/x".into())), Some(names[6]));
         assert_eq!(pick(Install::Manual), None);
+    }
+
+    #[test]
+    fn changelog_sections_up_to_a_version() {
+        let md = "# Changelog\n\nIntro.\n\n## 0.3.0 - unreleased\n- Future\n\n\
+                  ## [0.2.0] - 2026-12-06\n\n### Added\n- Updates\n\n## Notes\nignored\n\n\
+                  ## 0.1.0\n\nFirst release.\n";
+        let n = parse_changelog(md, &v("0.2.0"));
+        let versions: Vec<_> = n.iter().map(|n| n.version.to_string()).collect();
+        assert_eq!(versions, ["0.2.0", "0.1.0"]);
+        assert_eq!(n[0].date.as_deref(), Some("2026-12-06"));
+        assert_eq!(n[0].body, "### Added\n- Updates");
+        assert_eq!(n[1].date, None);
+        assert_eq!(n[1].body, "First release.");
     }
 
     #[test]

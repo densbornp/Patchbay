@@ -10,7 +10,7 @@ use crate::app::App;
 use crate::icons::{Icon, tinted};
 use crate::message::Message;
 use crate::style;
-use crate::update::{Available, Phase, percent};
+use crate::update::{Available, Notes, Phase, percent};
 
 /// Colourful pill that opens the update dialog; `None` while there's no update.
 pub fn badge(app: &App) -> Option<Element<'_, Message>> {
@@ -43,30 +43,7 @@ pub fn badge(app: &App) -> Option<Element<'_, Message>> {
 }
 
 pub fn view<'a>(app: &'a App, a: &'a Available) -> Element<'a, Message> {
-    let theme = app.theme();
-    let mut md = markdown::Settings::with_text_size(14, &theme);
-    md.h1_size = 17.0.into();
-    md.h2_size = 16.0.into();
-    md.h3_size = 15.0.into();
-    md.h4_size = 14.0.into();
-    md.spacing = 10.0.into();
-
-    let mut notes = column![].spacing(18);
-    for n in &a.notes {
-        let mut head = row![text(format!("Version {}", n.version)).size(15).font(BOLD)]
-            .spacing(8)
-            .align_y(Alignment::Center);
-        if let Some(date) = &n.date {
-            head = head.push(ui::muted(date.as_str()).size(12));
-        }
-        notes = notes
-            .push(column![head, markdown::view(&n.items, md).map(Message::OpenUrl)].spacing(8));
-    }
-    let notes = container(ui::vscroll(notes.padding([2, 4])).height(Length::Shrink))
-        .padding([12, 14])
-        .max_height(340)
-        .width(Length::Fill)
-        .style(style::card);
+    let notes = notes_list(app, &a.notes, 340.0);
 
     let intro = column![
         row![
@@ -198,4 +175,76 @@ pub fn view<'a>(app: &'a App, a: &'a Available) -> Element<'a, Message> {
     .align_y(Alignment::Center);
 
     frame(Icon::Sparkles, "Update available", body, footer, 620.0)
+}
+
+/// Release notes, newest first, in a scrollable card.
+fn notes_list<'a>(app: &App, notes: &'a [Notes], max_height: f32) -> Element<'a, Message> {
+    let theme = app.theme();
+    let mut md = markdown::Settings::with_text_size(14, &theme);
+    md.h1_size = 17.0.into();
+    md.h2_size = 16.0.into();
+    md.h3_size = 15.0.into();
+    md.h4_size = 14.0.into();
+    md.spacing = 10.0.into();
+
+    let mut list = column![].spacing(18);
+    for n in notes {
+        let mut head = row![text(format!("Version {}", n.version)).size(15).font(BOLD)]
+            .spacing(8)
+            .align_y(Alignment::Center);
+        if let Some(date) = &n.date {
+            head = head.push(ui::muted(date.as_str()).size(12));
+        }
+        list =
+            list.push(column![head, markdown::view(&n.items, md).map(Message::OpenUrl)].spacing(8));
+    }
+    container(ui::vscroll(list.padding([2, 4])).height(Length::Shrink))
+        .padding([12, 14])
+        .max_height(max_height)
+        .width(Length::Fill)
+        .style(style::card)
+        .into()
+}
+
+/// "What's new": the changelog up to the running version.
+pub fn changelog<'a>(app: &'a App, notes: &'a [Notes]) -> Element<'a, Message> {
+    let status = match app.available.as_deref() {
+        Some(a) => format!("Version {} is available.", a.update.version),
+        None => "Changes in this and earlier versions.".to_string(),
+    };
+    let body = column![
+        column![
+            text(format!("Patchbay {}", current_version()))
+                .size(22)
+                .font(BOLD),
+            ui::muted(status).size(13),
+        ]
+        .spacing(4),
+        if notes.is_empty() {
+            Element::from(ui::muted("No changelog in this build."))
+        } else {
+            notes_list(app, notes, 440.0)
+        },
+    ]
+    .spacing(16);
+
+    let mut footer = row![ui::hspace()].spacing(8).align_y(Alignment::Center);
+    footer = footer.push(ui::text_button(
+        "Close",
+        style::secondary,
+        Some(Message::CloseDialog),
+    ));
+    if let Some(a) = app.available.as_deref() {
+        footer = footer.push(ui::labeled_filled(
+            Icon::Sparkles,
+            if a.in_progress() {
+                "Show update"
+            } else {
+                "Update…"
+            },
+            style::primary,
+            Some(Message::ShowUpdate),
+        ));
+    }
+    frame(Icon::History, "What's new", body, footer, 620.0)
 }

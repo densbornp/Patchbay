@@ -180,12 +180,67 @@ pub fn view(app: &App) -> Element<'_, Message> {
     }
 
     col = col.push(ui::vscroll(list).height(Length::Fill));
+    col = col.push(footer(app));
 
     container(col.padding(16))
         .width(Length::Fixed(style::SIDEBAR_WIDTH))
         .height(Length::Fill)
         .style(style::sidebar)
         .into()
+}
+
+/// Bottom of the sidebar: running version, opens the changelog.
+fn footer(app: &App) -> Element<'_, Message> {
+    let version = button(
+        row![
+            tinted(Icon::History, 13.0, style::muted),
+            text(format!(
+                "Version {}",
+                patchbay_core::update::current_version()
+            ))
+            .size(12)
+            .style(style::muted_text),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+    )
+    .padding([4, 8])
+    .style(style::ghost)
+    .on_press(Message::ShowChangelog);
+    let mut r = row![
+        iced::widget::tooltip(
+            version,
+            container(text("What's new").size(12))
+                .padding([4, 8])
+                .style(container::rounded_box),
+            iced::widget::tooltip::Position::Top,
+        ),
+        ui::hspace(),
+    ]
+    .align_y(Alignment::Center);
+    if let Some(a) = app.available.as_deref() {
+        r = r.push(
+            iced::widget::mouse_area(ui::badge(
+                Some(Icon::Sparkles),
+                format!("{} available", a.update.version),
+                |t: &Theme| t.palette().primary,
+            ))
+            .on_press(Message::ShowUpdate)
+            .interaction(iced::mouse::Interaction::Pointer),
+        );
+    }
+    column![
+        container(iced::widget::Space::new())
+            .width(Length::Fill)
+            .height(1)
+            .style(|t: &Theme| container::Style {
+                background: Some(style::line(t).into()),
+                ..Default::default()
+            }),
+        r,
+    ]
+    .spacing(8)
+    .into()
 }
 
 /// Dot colour from the server's state in the current job.
