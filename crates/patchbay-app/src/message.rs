@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use patchbay_core::config::ssh_config::SshHost;
 use patchbay_core::history::{JobRecord, JobSummary};
+use patchbay_core::update::{Progress, Update};
 
 use crate::app::{Shortcut, Tab};
 use crate::forms::AuthKind;
@@ -77,6 +78,22 @@ pub enum Message {
     OpenSettings,
     Settings(SettingsMsg),
 
+    // Self-update
+    /// Result of an update check; `manual` = "Check now" in the settings.
+    UpdateChecked {
+        manual: bool,
+        result: Result<Option<Update>, String>,
+    },
+    CheckForUpdates,
+    /// Open the update dialog (badge).
+    ShowUpdate,
+    InstallUpdate,
+    UpdateProgress(Progress),
+    UpdateDownloaded(Result<PathBuf, String>),
+    /// Installed and the new version started: quit.
+    UpdateInstalled(Result<(), String>),
+    OpenUrl(String),
+
     #[cfg(feature = "screenshot")]
     DevScene,
     #[cfg(feature = "screenshot")]
@@ -95,6 +112,7 @@ pub enum SettingsMsg {
     MaxParallel(String),
     ConnectTimeout(String),
     CommandTimeout(String),
+    CheckUpdates(bool),
     Save,
     Cancel,
 }

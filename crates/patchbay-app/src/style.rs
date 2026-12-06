@@ -278,6 +278,48 @@ pub fn primary(theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+/// Colours of the "update available" badge: violet → pink → orange in every theme,
+/// so it stands out from the accent colour.
+const UPDATE_GRADIENT: [Color; 3] = [
+    Color::from_rgb(0.545, 0.361, 0.965),
+    Color::from_rgb(0.925, 0.282, 0.600),
+    Color::from_rgb(0.976, 0.451, 0.086),
+];
+
+/// Bright gradient pill for "a new version is available".
+pub fn update_badge(_: &Theme, status: button::Status) -> button::Style {
+    let lift = match status {
+        button::Status::Hovered => 0.12,
+        button::Status::Pressed => -0.08,
+        _ => 0.0,
+    };
+    let shade = |c: Color| {
+        if lift >= 0.0 {
+            mix(c, Color::WHITE, lift)
+        } else {
+            mix(c, Color::BLACK, -lift)
+        }
+    };
+    let gradient = iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_2))
+        .add_stop(0.0, shade(UPDATE_GRADIENT[0]))
+        .add_stop(0.55, shade(UPDATE_GRADIENT[1]))
+        .add_stop(1.0, shade(UPDATE_GRADIENT[2]));
+    button::Style {
+        background: Some(iced::Background::Gradient(gradient.into())),
+        text_color: Color::WHITE,
+        border: Border {
+            radius: 999.0.into(),
+            ..Default::default()
+        },
+        shadow: iced::Shadow {
+            color: alpha(UPDATE_GRADIENT[1], 0.35),
+            offset: iced::Vector::new(0.0, 2.0),
+            blur_radius: 10.0,
+        },
+        snap: true,
+    }
+}
+
 /// Outlined, quiet button.
 pub fn secondary(theme: &Theme, status: button::Status) -> button::Style {
     let bg = match status {

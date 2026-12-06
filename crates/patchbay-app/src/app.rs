@@ -12,12 +12,14 @@ use patchbay_core::exec::{
 };
 use patchbay_core::history::{self, HistoryStore, JobRecord, JobSummary, ServerRecord};
 use patchbay_core::ssh::{KnownHosts, OutputLine, SessionPool};
+use patchbay_core::update::Install;
 use patchbay_core::{SecretKind, SecretStore};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::forms::{CommandForm, ServerForm, SettingsForm, TestState};
 use crate::message::{CommandFormMsg, Message, NewSecrets, ServerFormMsg, SettingsMsg};
+use crate::update::{self, Available, CheckState, Phase};
 use crate::views;
 
 /// Output lines kept per server; older lines are dropped to keep the UI fast.
@@ -54,6 +56,12 @@ pub struct App {
     pub terminal_viewport: Option<(f32, f32)>,
     /// Collapse the "Other commands" section (commands for other tags).
     pub hide_other_commands: bool,
+    /// How this copy was installed (decides which package an update downloads).
+    pub install: Install,
+    /// A newer version, once a check found one.
+    pub available: Option<Box<Available>>,
+    /// "Check now" in the settings.
+    pub update_check: CheckState,
 }
 
 /// Terminal scroll position: offset from the top, content and viewport height.
@@ -277,6 +285,8 @@ pub enum Dialog {
     History(Vec<JobSummary>),
     Import(Vec<ImportRow>),
     Settings(Box<SettingsForm>),
+    /// New version: notes, "Update now" (state in [`App::available`]).
+    Update,
 }
 
 /// A host from ~/.ssh/config in the import dialog.
@@ -289,7 +299,10 @@ pub struct ImportRow {
 
 impl App {
     pub fn new() -> (Self, Task<Message>) {
-        let mut app = Self::default();
+        let mut app = Self {
+            install: Install::detect(),
+            ..Self::default()
+        };
         let store = match ConfigStore::default_location() {
             Ok(store) => store,
             Err(e) => {
@@ -360,7 +373,15 @@ impl App {
         match message {
             Message::ConfigLoaded(Ok(config)) => {
                 self.focused = config.servers.first().map(|s| s.id);
+                let check = config.settings.check_updates;
                 self.config = config;
+                #[cfg(feature = "screenshot")]
+                if crate::dev::enabled() {
+                    return Task::none();
+                }
+                if check {
+                    return update::check(self.install.clone(), false);
+                }
             }
             Message::ConfigLoaded(Err(e)) => self.error = Some(e),
             Message::ConfigSaved(Ok(())) => {}
@@ -541,6 +562,70 @@ impl App {
                 self.dialog = Some(Dialog::Settings(Box::new(SettingsForm::new(&self.config))));
             }
             Message::Settings(msg) => return self.on_settings(msg),
+            Message::UpdateChecked { manual, result } => {
+                return self.on_update_checked(manual, result);
+            }
+            Message::CheckForUpdates => {
+                self.update_check = CheckState::Checking;
+                return update::check(self.install.clone(), true);
+            }
+            Message::ShowUpdate => {
+                if self.available.is_some() && self.dialog.is_none() {
+                    self.dialog = Some(Dialog::Update);
+                }
+            }
+            Message::InstallUpdate => {
+                let busy = self.is_busy();
+                let Some(a) = self.available.as_deref_mut() else {
+                    return Task::none();
+                };
+                if a.in_progress() || busy {
+                    return Task::none();
+                }
+                if a.update.asset.is_none() {
+                    let page = a.update.page.clone();
+                    return self.update(Message::OpenUrl(page));
+                }
+                a.phase = Phase::Downloading {
+                    done: 0,
+                    total: None,
+                };
+                return update::download(a.update.clone(), &self.install);
+            }
+            Message::UpdateProgress((done, total)) => {
+                if let Some(a) = self.available.as_deref_mut()
+                    && matches!(a.phase, Phase::Downloading { .. })
+                {
+                    a.phase = Phase::Downloading { done, total };
+                }
+            }
+            Message::UpdateDownloaded(result) => {
+                let Some(a) = self.available.as_deref_mut() else {
+                    return Task::none();
+                };
+                match result {
+                    Ok(package) => {
+                        a.phase = Phase::Installing;
+                        // Show the dialog again: polkit/UAC may ask for a password.
+                        if self.dialog.is_none() {
+                            self.dialog = Some(Dialog::Update);
+                        }
+                        return update::install(self.install.clone(), package);
+                    }
+                    Err(e) => a.phase = Phase::Failed(e),
+                }
+            }
+            Message::UpdateInstalled(Ok(())) => return iced::exit(),
+            Message::UpdateInstalled(Err(e)) => {
+                if let Some(a) = self.available.as_deref_mut() {
+                    a.phase = Phase::Failed(e);
+                }
+            }
+            Message::OpenUrl(url) => {
+                if let Err(e) = open::that_detached(&url) {
+                    self.error = Some(format!("Could not open {url}: {e}"));
+                }
+            }
             #[cfg(feature = "screenshot")]
             Message::DevScene => {
                 if let Ok(theme) = std::env::var("PATCHBAY_THEME") {
@@ -672,6 +757,15 @@ impl App {
                 return self.retry(server);
             }
             Message::CloseDialog => {
+                // The installer may be waiting for a password: keep the dialog up.
+                if matches!(self.dialog, Some(Dialog::Update))
+                    && self
+                        .available
+                        .as_ref()
+                        .is_some_and(|a| a.phase == Phase::Installing)
+                {
+                    return Task::none();
+                }
                 if matches!(self.dialog, Some(Dialog::Settings(_))) {
                     return self.on_settings(SettingsMsg::Cancel);
                 }
@@ -679,6 +773,47 @@ impl App {
                 return self.next_prompt();
             }
             Message::Exec(event) => return self.on_exec(event),
+        }
+        Task::none()
+    }
+
+    fn on_update_checked(
+        &mut self,
+        manual: bool,
+        result: Result<Option<patchbay_core::update::Update>, String>,
+    ) -> Task<Message> {
+        match result {
+            Ok(Some(found)) => {
+                if manual {
+                    self.update_check = CheckState::Idle;
+                }
+                let known = self
+                    .available
+                    .as_ref()
+                    .is_some_and(|a| a.update.version == found.version);
+                if !known {
+                    self.available = Some(Box::new(Available::new(found)));
+                }
+                // Greet the user once at start; afterwards the badge is the way in.
+                if !manual && !known {
+                    if self.dialog.is_none() {
+                        self.dialog = Some(Dialog::Update);
+                    } else {
+                        self.prompts.push_back(Dialog::Update);
+                    }
+                }
+            }
+            Ok(None) => {
+                if manual {
+                    self.update_check = CheckState::UpToDate;
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "update check failed");
+                if manual {
+                    self.update_check = CheckState::Failed(e);
+                }
+            }
         }
         Task::none()
     }
@@ -1117,6 +1252,7 @@ impl App {
             SettingsMsg::MaxParallel(v) => form.max_parallel = v,
             SettingsMsg::ConnectTimeout(v) => form.connect_timeout = v,
             SettingsMsg::CommandTimeout(v) => form.command_timeout = v,
+            SettingsMsg::CheckUpdates(on) => form.check_updates = on,
             SettingsMsg::Cancel => {
                 *look = form.original.clone();
                 self.dialog = None;

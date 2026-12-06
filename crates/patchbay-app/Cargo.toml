@@ -30,6 +30,7 @@ png.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+open.workspace = true
 
 [features]
 # Dev tool: PATCHBAY_SCREENSHOT=<file.png> saves a screenshot of the window and exits.

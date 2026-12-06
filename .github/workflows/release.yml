@@ -13,6 +13,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Read-only token embedded into the app for the update check (see docs/RELEASING.md).
+  PATCHBAY_UPDATE_TOKEN: ${{ secrets.PATCHBAY_UPDATE_TOKEN }}
 
 jobs:
   version:
@@ -28,6 +30,13 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$version" ]]; then
             echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
             exit 1
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/* ]] && ! scripts/changelog.sh "$version" > /dev/null; then
+            echo "::error::CHANGELOG.md has no section for $version"
+            exit 1
+          fi
+          if [[ -z "$PATCHBAY_UPDATE_TOKEN" ]]; then
+            echo "::warning::secret PATCHBAY_UPDATE_TOKEN is not set: this build can't check for updates"
           fi
 
   linux:
@@ -115,6 +124,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+      - run: scripts/changelog.sh "${{ needs.version.outputs.version }}" > "$RUNNER_TEMP/notes.md"
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -124,5 +135,6 @@ jobs:
         with:
           draft: true
           name: Patchbay ${{ needs.version.outputs.version }}
-          generate_release_notes: true
+          # Shown in the app's update dialog: keep it user-facing.
+          body_path: ${{ runner.temp }}/notes.md
           files: dist/*

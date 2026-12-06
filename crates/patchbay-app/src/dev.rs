@@ -4,7 +4,8 @@
 //! PATCHBAY_SCREENSHOT=shot.png PATCHBAY_SCENE=run PATCHBAY_THEME="Tokyo Night" \
 //!   cargo run -p patchbay --features screenshot
 //! ```
-//! Scenes: `main` (default), `run`, `terminal`, `follow`, `paused`, `other`, `confirm`, `settings`, `server`, `command`, `history`.
+//! Scenes: `main` (default), `run`, `terminal`, `follow`, `paused`, `other`, `confirm`, `settings`, `server`, `command`, `history`,
+//! `update` (dialog), `badge` (dialog closed), `downloading`, `update-settings`.
 
 use std::time::Duration;
 
@@ -118,7 +119,67 @@ pub fn scene(app: &mut App) -> Task<Message> {
         }
         "command" => Task::batch([app.update(Message::EditCommand(first_cmd)), wait(800)]),
         "history" => Task::batch([app.update(Message::ShowHistory), wait(1200)]),
+        "update" | "badge" | "downloading" | "update-settings" => {
+            app.install = patchbay_core::update::Install::Deb;
+            let _ = app.update(Message::UpdateChecked {
+                manual: false,
+                result: Ok(Some(fake_update())),
+            });
+            match scene.as_str() {
+                "badge" => {
+                    let _ = app.update(Message::CloseDialog);
+                }
+                "downloading" => {
+                    if let Some(a) = app.available.as_deref_mut() {
+                        a.phase = crate::update::Phase::Downloading {
+                            done: 7_340_032,
+                            total: Some(12_582_912),
+                        };
+                    }
+                }
+                "update-settings" => {
+                    let _ = app.update(Message::CloseDialog);
+                    let _ = app.update(Message::OpenSettings);
+                }
+                _ => {}
+            }
+            wait(800)
+        }
         _ => wait(800),
+    }
+}
+
+/// A made-up release, two versions ahead, with typical release notes.
+fn fake_update() -> patchbay_core::update::Update {
+    use patchbay_core::update::{Asset, ReleaseNotes, Update, Version};
+    let v = |s: &str| Version::parse(s).unwrap();
+    Update {
+        version: v("0.3.0"),
+        page: "https://github.com/densbornp/Patchbay/releases/tag/v0.3.0".into(),
+        notes: vec![
+            ReleaseNotes {
+                version: v("0.3.0"),
+                date: Some("2026-12-20".into()),
+                body: "### Added\n- Patchbay updates itself: it checks for a new version at start \
+                       and installs it with one click.\n- Jump hosts (`ProxyJump`) for servers \
+                       behind a bastion.\n\n### Fixed\n- The terminal keeps following the output \
+                       after switching tabs."
+                    .into(),
+            },
+            ReleaseNotes {
+                version: v("0.2.0"),
+                date: Some("2026-12-10".into()),
+                body: "### Changed\n- Faster reconnects when a pooled connection died.\n\
+                       - Commands for other tags are listed under **Other commands**."
+                    .into(),
+            },
+        ],
+        asset: Some(Asset {
+            name: "patchbay_0.3.0-1_amd64.deb".into(),
+            url: String::new(),
+            size: 12_582_912,
+        }),
+        checksums: None,
     }
 }
 

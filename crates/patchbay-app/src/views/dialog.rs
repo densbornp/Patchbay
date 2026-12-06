@@ -237,6 +237,10 @@ pub fn view<'a>(app: &'a App, dialog: &'a Dialog) -> Element<'a, Message> {
         Dialog::ServerForm(form) => super::forms::server(app, form),
         Dialog::CommandForm(form) => super::forms::command(form),
         Dialog::Settings(form) => super::settings::view(app, form),
+        Dialog::Update => match app.available.as_deref() {
+            Some(a) => super::update::view(app, a),
+            None => frame(Icon::Sparkles, "Update", ui::muted("No update found."), cancel("Close"), 420.0),
+        },
     }
 }
 

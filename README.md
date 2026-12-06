@@ -20,6 +20,15 @@ Download a package for your system from the
 To build from source: `cargo build --release -p patchbay` (binary in `target/release/`).
 See [docs/RELEASING.md](docs/RELEASING.md) for packaging.
 
+## Updates
+
+Patchbay checks for a new version when it starts (Settings → Updates turns that off or
+checks by hand). If there is one, a dialog shows the version and what changed. **Update
+now** downloads the package that matches your install (.deb, .rpm, AppImage, MSI or
+.dmg), verifies it, installs it and restarts Patchbay; Linux packages and the MSI ask
+for your password. **Later** leaves a colourful badge in the top right corner that
+opens the dialog again. Portable copies (zip, tarball) link to the download page instead.
+
 ## Themes
 
 Open **Settings** (sliders icon next to the logo, or `Ctrl+,`) to pick a theme, an accent
@@ -72,7 +81,7 @@ PATCHBAY_CONFIG=target/dev-sshd/patchbay.toml cargo run -p patchbay
 ```
 
 For UI work, the `screenshot` feature renders a scene to a PNG and exits
-(scenes: `main`, `run`, `terminal`, `follow`, `paused`, `other`, `confirm`, `settings`, `server`, `command`, `history`):
+(scenes: `main`, `run`, `terminal`, `follow`, `paused`, `other`, `confirm`, `settings`, `server`, `command`, `history`, `update`, `badge`, `downloading`, `update-settings`):
 
 ```bash
 PATCHBAY_CONFIG=target/dev-sshd/patchbay.toml PATCHBAY_SCREENSHOT=shot.png \

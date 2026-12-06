@@ -28,8 +28,13 @@ directories = "6"
 keyring = "4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-iced = { version = "0.14", features = ["tokio", "svg"] }
+iced = { version = "0.14", features = ["tokio", "svg", "markdown"] }
 png = "0.18"
+# Self-update: HTTPS with rustls (no OpenSSL), version compare, checksums.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "system-proxy"] }
+semver = "1"
+sha2 = "0.11"
+open = "5"
 
 [profile.release]
 lto = "thin"

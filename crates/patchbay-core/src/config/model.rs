@@ -45,6 +45,8 @@ pub struct Settings {
     pub connect_timeout_secs: u64,
     /// Default per-command timeout; a command template may override it.
     pub command_timeout_secs: u64,
+    /// Look for a new Patchbay version when the app starts.
+    pub check_updates: bool,
 }
 
 impl Default for Settings {
@@ -53,6 +55,7 @@ impl Default for Settings {
             max_parallel: 8,
             connect_timeout_secs: 10,
             command_timeout_secs: 1800,
+            check_updates: true,
         }
     }
 }

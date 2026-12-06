@@ -14,6 +14,10 @@ use crate::style;
 pub fn view(app: &App) -> Element<'_, Message> {
     let mut pane = column![].spacing(12);
 
+    if let Some(badge) = super::update::badge(app) {
+        pane = pane.push(row![ui::hspace(), badge]);
+    }
+
     if let Some(err) = &app.error {
         pane = pane.push(ui::banner(Icon::Alert, err.as_str(), |t: &Theme| {
             t.palette().danger

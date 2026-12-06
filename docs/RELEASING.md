@@ -4,17 +4,68 @@
 
 1. Bump `version` in the root `Cargo.toml` (`[workspace.package]`) and add a
    `<release>` entry to `packaging/linux/com.burningstack.Patchbay.metainfo.xml`.
-2. Commit, then tag and push:
+2. Write the version's section in `CHANGELOG.md` (`## 0.2.0 - 2026-12-20`). It becomes
+   the release text on GitHub and is what users see in the app's update dialog
+   (`scripts/changelog.sh 0.2.0` prints it). The workflow fails without it.
+3. Commit, then tag and push:
    ```bash
    git tag v0.2.0
    git push origin main v0.2.0
    ```
-3. The **Release** workflow (`.github/workflows/release.yml`) checks that the tag matches
+4. The **Release** workflow (`.github/workflows/release.yml`) checks that the tag matches
    the version, builds everything below on GitHub's runners and creates a **draft**
    release with the files and `SHA256SUMS.txt`. Review it on GitHub and publish it.
 
 "Run workflow" on the Release workflow builds the same packages as workflow artifacts,
 without creating a release – useful to test packaging changes.
+
+Only **published** releases count for the in-app update: drafts and pre-releases (and
+versions like `0.3.0-rc.1`) are never offered.
+
+## Update token (private repository)
+
+While the repository is private, the app needs a token to read its releases. The
+release workflow embeds it at build time from the repository secret
+`PATCHBAY_UPDATE_TOKEN`; without the secret the packages build fine but can't check for
+updates (the workflow warns).
+
+1. GitHub → Settings → Developer settings → **Fine-grained personal access tokens** →
+   Generate new token.
+   - Repository access: **Only select repositories** → `Patchbay`.
+   - Permissions → Repository permissions → **Contents: Read-only** (Metadata:
+     Read-only is added automatically). Nothing else.
+   - Expiration: as long as you're comfortable with. **When it expires, installed
+     copies can no longer check for updates**; ship a release with a new token before
+     that date.
+2. Repository → Settings → Secrets and variables → Actions → New repository secret:
+   name `PATCHBAY_UPDATE_TOKEN`, value the token.
+
+The token is XOR-masked in the binary, which only keeps it out of `strings` output:
+**anyone who has a Patchbay binary can extract it and read the repository** (code and
+releases). That's why it must stay read-only and limited to this one repository. To
+revoke access, delete the token on GitHub; old builds then stop finding updates.
+When the repository becomes public, the app works without a token.
+
+To test the update check locally, run a build with an older version and the token at
+run time: `PATCHBAY_UPDATE_TOKEN=github_pat_… cargo run -p patchbay`.
+
+### How the app updates itself
+
+`patchbay-core/src/update.rs` lists the releases, picks the newest one above the
+running version and the package that matches how Patchbay was installed, downloads it,
+checks it against `SHA256SUMS.txt`, installs it and starts the new version:
+
+| Installed as | Detected by | Installed with |
+|---|---|---|
+| AppImage | `$APPIMAGE` | the file is replaced in place |
+| .deb | `/usr/bin/patchbay` + `/var/lib/dpkg/info/patchbay.list` | `pkexec dpkg -i` (password prompt) |
+| .rpm | `/usr/bin/patchbay` + `rpm -q patchbay` | `pkexec rpm -U` (password prompt) |
+| Windows MSI | exe in `Program Files\Patchbay` | `msiexec /passive` (UAC prompt), then restarts |
+| macOS app | exe inside a `.app` bundle | bundle replaced from the `.dmg` (`hdiutil`, `ditto`) |
+| tarball, portable zip, `cargo run` | anything else | not automatic: the dialog links the release page |
+
+The asset file names in the release workflow and `Install::asset_suffix` must match
+(a unit test checks the current names).
 
 ## What gets built
 

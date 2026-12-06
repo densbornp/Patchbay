@@ -267,6 +267,7 @@ pub struct SettingsForm {
     pub max_parallel: String,
     pub connect_timeout: String,
     pub command_timeout: String,
+    pub check_updates: bool,
     pub errors: Vec<String>,
 }
 
@@ -277,6 +278,7 @@ impl SettingsForm {
             max_parallel: config.settings.max_parallel.to_string(),
             connect_timeout: config.settings.connect_timeout_secs.to_string(),
             command_timeout: config.settings.command_timeout_secs.to_string(),
+            check_updates: config.settings.check_updates,
             errors: vec![],
         }
     }
@@ -300,6 +302,7 @@ impl SettingsForm {
             max_parallel,
             connect_timeout_secs,
             command_timeout_secs,
+            check_updates: self.check_updates,
         })
     }
 }

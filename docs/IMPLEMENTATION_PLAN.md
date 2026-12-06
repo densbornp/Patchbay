@@ -214,6 +214,14 @@ and leaves the door open for a `patchbay` CLI later.
   packages and creates a draft GitHub release with `SHA256SUMS.txt`. See
   `docs/RELEASING.md`.
 
+### Self-update ✅
+- [x] Check GitHub releases at start (`patchbay-core::update`), optional in the settings, plus "Check now"
+- [x] Private repo: read-only fine-grained token from the `PATCHBAY_UPDATE_TOKEN` secret, embedded (masked) at build time
+- [x] Dialog with the new version and the notes of every version since the running one (markdown)
+- [x] "Later" → gradient badge in the top right corner; shows download progress
+- [x] Download the package for this install type, verify against `SHA256SUMS.txt`, install (AppImage swap, `pkexec dpkg/rpm`, `msiexec`, `.dmg` bundle swap), restart
+- [x] Release notes come from `CHANGELOG.md` (`scripts/changelog.sh`)
+
 ## 5. Security considerations
 
 - **No secrets in the config file.** Only the keyring holds passwords/passphrases.
@@ -222,6 +230,7 @@ and leaves the door open for a `patchbay` CLI later.
 - **Broadcasts and destructive commands require confirmation** listing every target.
 - sudo passwords are sent over the channel's stdin, never in argv (would show in `ps`).
 - Prefer ssh-agent so private keys never enter Patchbay's memory.
+- **Updates are verified** against the release's `SHA256SUMS.txt` before installing. The embedded update token can be extracted from any binary, so it is read-only and limited to this repository (see `docs/RELEASING.md`).
 
 ## 6. Open questions
 

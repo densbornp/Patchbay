@@ -97,6 +97,7 @@ pub fn view<'a>(app: &'a App, f: &'a SettingsForm) -> Element<'a, Message> {
             .spacing(12),
         ]
         .spacing(12),
+        updates(app, f),
     ]
     .spacing(22);
     if !f.errors.is_empty() {
@@ -142,5 +143,54 @@ fn swatch_default<'a>(selected: bool) -> Element<'a, Message> {
     .padding(6)
     .style(move |t: &Theme, s| style::swatch(style::muted(t), selected)(t, s))
     .on_press(Message::Settings(M::Accent(None)))
+    .into()
+}
+
+fn updates<'a>(app: &'a App, f: &'a SettingsForm) -> Element<'a, Message> {
+    use crate::update::CheckState;
+    let checking = app.update_check == CheckState::Checking;
+    let status: Element<'a, Message> = match (&app.update_check, app.available.as_deref()) {
+        (CheckState::Checking, _) => ui::muted("Checking…").size(13).into(),
+        (CheckState::Failed(e), _) => text(format!("Check failed: {e}"))
+            .size(13)
+            .style(|t: &Theme| text::Style {
+                color: Some(t.palette().danger),
+            })
+            .into(),
+        (_, Some(a)) => text(format!(
+            "Version {} is available, see the badge at the top right.",
+            a.update.version
+        ))
+        .size(13)
+        .style(style::primary_text)
+        .into(),
+        (CheckState::UpToDate, None) => ui::muted("You have the newest version.").size(13).into(),
+        (CheckState::Idle, None) => ui::muted(format!(
+            "You have version {}.",
+            patchbay_core::update::current_version()
+        ))
+        .size(13)
+        .into(),
+    };
+    column![
+        ui::section("Updates"),
+        iced::widget::checkbox(f.check_updates)
+            .label("Check for a new version when Patchbay starts")
+            .size(15)
+            .text_size(13)
+            .on_toggle(|on| Message::Settings(M::CheckUpdates(on))),
+        row![
+            ui::labeled(
+                Icon::Rerun,
+                "Check now",
+                style::secondary,
+                (!checking).then_some(Message::CheckForUpdates)
+            ),
+            status,
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(12)
     .into()
 }

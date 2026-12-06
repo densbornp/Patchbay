@@ -6,3 +6,4 @@ pub mod output;
 pub mod servers;
 pub mod settings;
 pub mod ui;
+pub mod update;
