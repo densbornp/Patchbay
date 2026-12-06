@@ -535,7 +535,7 @@ fn install_dmg(dmg: &Path, bundle: &Path) -> Result<()> {
         .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
         .arg(&mount)
         .arg(dmg))?;
-    let result = (|| {
+    let result: Result<()> = (|| {
         let app = std::fs::read_dir(&mount)?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .find(|p| p.extension().is_some_and(|e| e == "app"))
