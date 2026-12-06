@@ -114,6 +114,42 @@ pub struct CommandTemplate {
     pub only_tags: Vec<String>,
 }
 
+impl Config {
+    /// What a new user starts with: no servers, two example update commands.
+    pub fn first_start() -> Self {
+        Self {
+            commands: example_commands(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Example commands for a fresh config (users can edit or delete them).
+pub fn example_commands() -> Vec<CommandTemplate> {
+    let example = |name: &str, script: &str, tag: &str| CommandTemplate {
+        id: Uuid::new_v4(),
+        name: name.into(),
+        description: String::new(),
+        script: script.into(),
+        sudo: true,
+        confirm: false,
+        timeout_secs: None,
+        only_tags: vec![tag.into()],
+    };
+    vec![
+        example(
+            "Update Debian based servers",
+            "apt update && apt upgrade -y",
+            "debian",
+        ),
+        example(
+            "Update Fedora based servers",
+            "dnf upgrade --refresh -y && flatpak update -y && dnf needs-restarting",
+            "fedora",
+        ),
+    ]
+}
+
 impl CommandTemplate {
     pub fn applies_to(&self, server: &Server) -> bool {
         self.only_tags.is_empty() || self.only_tags.iter().any(|t| server.tags.contains(t))

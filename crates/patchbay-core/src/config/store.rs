@@ -36,13 +36,16 @@ impl ConfigStore {
         self.path.with_extension("toml.bak")
     }
 
-    /// Loads the config. Servers and commands written by hand usually have no
+    /// Loads the config; without a config file (first start) that's
+    /// [`Config::first_start`] with the example commands. Servers and commands written by hand usually have no
     /// `id`; they get one here and the file is saved once, so ids (and with them
     /// keyring entries) stay the same across restarts.
     pub async fn load(&self) -> Result<Config> {
         let text = match tokio::fs::read_to_string(&self.path).await {
             Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Config::first_start());
+            }
             Err(e) => return Err(e.into()),
         };
         let config: Config = toml::from_str(&text).map_err(|e| Error::Config(e.to_string()))?;

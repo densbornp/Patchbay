@@ -12,6 +12,8 @@ users. Markdown works (headings, lists, **bold**, `code`, links).
 - The output can be selected and copied in parts (Ctrl+C); "Copy all" above the output
   copies all of it.
 - The version is shown at the bottom of the sidebar; click it to see what changed.
+- New users start with two example commands: "Update Debian based servers" and
+  "Update Fedora based servers" (for servers tagged `debian` / `fedora`).
 
 ## 0.2.0 - 2026-12-06
 

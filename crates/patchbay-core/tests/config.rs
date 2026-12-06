@@ -63,3 +63,47 @@ async fn ids_are_assigned_once_and_backup_kept() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn first_start_has_the_example_commands() {
+    let dir = std::env::temp_dir().join(format!("patchbay-test-{}", uuid::Uuid::new_v4()));
+    let store = ConfigStore::at(dir.join("patchbay.toml"));
+    let cfg = store.load().await.unwrap();
+    assert!(cfg.servers.is_empty());
+    let summary: Vec<_> = cfg
+        .commands
+        .iter()
+        .map(|c| {
+            (
+                c.name.as_str(),
+                c.script.as_str(),
+                c.sudo,
+                c.only_tags.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (
+                "Update Debian based servers",
+                "apt update && apt upgrade -y",
+                true,
+                vec!["debian".to_string()]
+            ),
+            (
+                "Update Fedora based servers",
+                "dnf upgrade --refresh -y && flatpak update -y && dnf needs-restarting",
+                true,
+                vec!["fedora".to_string()]
+            ),
+        ]
+    );
+
+    // Deleting them sticks: once the file exists, nothing is added again.
+    let mut emptied = cfg.clone();
+    emptied.commands.clear();
+    store.save(&emptied).await.unwrap();
+    assert!(store.load().await.unwrap().commands.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
