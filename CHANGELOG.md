@@ -4,6 +4,24 @@ User-facing changes per version. The section of a version becomes the text of it
 GitHub release and is shown in the app's "Update available" dialog, so write it for
 users. Markdown works (headings, lists, **bold**, `code`, links).
 
+## 1.1.2 - 2026-12-21
+
+### Fixed
+- **Cancel** and timeouts now really stop commands that run with sudo. Before, Patchbay
+  said "Cancelled" while programs such as `apt` could keep running on the server.
+- If a command doesn't stop within 5 seconds, the output now says that it may still be
+  running.
+- "Re-run on unsuccessful" asks for confirmation like a normal run: for commands that
+  need it and whenever there is more than one server.
+- The example commands for new users no longer show a successful Fedora update as failed
+  when a reboot is recommended, work without Flatpak, and no longer stop at questions
+  about changed config files on Debian (your version of the file is kept). Commands you
+  already have are not changed.
+
+### Security
+- On Linux and macOS, the history (which contains command output) can now only be read
+  by your own user account.
+
 ## 1.1.1 - 2026-12-06
 
 ### Security
