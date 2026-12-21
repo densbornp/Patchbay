@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::command::{Plan, SUDO_NOPASSWD_CHECK, SUDO_PASSWORD_CHECK, plan};
+use super::command::{CANCEL_LINE, Plan, SUDO_NOPASSWD_CHECK, SUDO_PASSWORD_CHECK, plan};
 use super::{ExecEvent, JobId, RunStatus};
 use crate::config::{AuthMethod, CommandTemplate, Server, Settings};
 use crate::ssh::{
@@ -147,7 +147,7 @@ async fn run(
         };
 
         // The sudo checks are short and can simply be abandoned on cancel; the command
-        // itself handles cancel by sending SIGTERM (see `Running::collect`).
+        // itself is terminated on cancel (see `Running::collect`).
         let prepared = tokio::select! {
             p = prepare(&session, &req) => p,
             _ = cancel.cancelled() => Err(Outcome::Done(RunStatus::Cancelled)),
@@ -234,7 +234,9 @@ async fn execute(
     cancel: &CancellationToken,
 ) -> Outcome {
     let (job, server) = (req.job, req.server.id);
-    let running = match session.start(command, stdin.as_deref()).await {
+    // SIGTERM can't reach a command that runs as root; sudo commands watch stdin.
+    let cancel_line = req.command.sudo.then_some(CANCEL_LINE);
+    let running = match session.start(command, stdin.as_deref(), cancel_line).await {
         Ok(r) => r,
         Err(e) => return e.into(),
     };

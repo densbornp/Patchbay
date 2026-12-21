@@ -905,7 +905,7 @@ impl App {
                     if self.command(command).is_none() {
                         self.error = Some("That command no longer exists.".into());
                     } else if !servers.is_empty() {
-                        return self.start_job(command, servers);
+                        return self.run_or_confirm(command, servers);
                     }
                 }
             }
@@ -1018,12 +1018,18 @@ impl App {
         if self.is_busy() {
             return Task::none();
         }
+        let targets = self.targets().iter().map(|s| s.id).collect();
+        self.run_or_confirm(command_id, targets)
+    }
+
+    /// Starts the command on those `targets` it applies to, after asking if necessary.
+    fn run_or_confirm(&mut self, command_id: Uuid, targets: Vec<Uuid>) -> Task<Message> {
         let Some(command) = self.command(command_id) else {
             return Task::none();
         };
-        let (servers, skipped): (Vec<&Server>, Vec<&Server>) = self
-            .targets()
+        let (servers, skipped): (Vec<&Server>, Vec<&Server>) = targets
             .into_iter()
+            .filter_map(|id| self.server(id))
             .partition(|s| command.applies_to(s));
         if servers.is_empty() {
             self.error = Some("This command does not apply to any selected server.".into());
@@ -1786,6 +1792,55 @@ mod pane_tests {
         app.job = Some(running);
         let _ = app.update(Message::CloseJob);
         assert!(app.job.is_some(), "a running job stays visible");
+    }
+
+    /// "Re-run on unsuccessful" for a job that failed on `servers` servers.
+    fn rerun(confirm: bool, servers: usize) -> App {
+        let command = CommandTemplate {
+            id: Uuid::new_v4(),
+            name: "x".into(),
+            description: String::new(),
+            script: "x".into(),
+            sudo: false,
+            confirm,
+            timeout_secs: None,
+            only_tags: vec![],
+        };
+        let mut app = App::default();
+        let mut job = finished_job();
+        job.command = command.id;
+        job.runs.clear();
+        job.servers.clear();
+        for i in 0..servers {
+            let server = Server {
+                id: Uuid::new_v4(),
+                name: format!("s{i}"),
+                host: "h".into(),
+                port: 22,
+                user: "u".into(),
+                auth: Default::default(),
+                tags: vec![],
+            };
+            let run = ServerRun {
+                phase: RunPhase::Done(RunStatus::ExitCode { code: 1 }, Duration::ZERO),
+                ..ServerRun::default()
+            };
+            job.servers.push(server.id);
+            job.runs.insert(server.id, run);
+            app.config.servers.push(server);
+        }
+        app.config.commands.push(command);
+        app.job = Some(job);
+        let _ = app.update(Message::RerunFailed);
+        app
+    }
+
+    #[test]
+    fn rerun_asks_like_a_first_run() {
+        let asks = |app: &App| matches!(&app.dialog, Some(Dialog::Confirm { .. }));
+        assert!(asks(&rerun(true, 1)), "confirm = true");
+        assert!(asks(&rerun(false, 2)), "several servers");
+        assert!(!asks(&rerun(false, 1)), "harmless, one server");
     }
 
     #[test]

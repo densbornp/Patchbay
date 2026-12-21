@@ -127,7 +127,9 @@ and leaves the door open for a `patchbay` CLI later.
   `CancellationToken` per job. Every server ends with exactly one `Finished` event
   (also if its task panics), the job with `JobDone`.
 - Cancel / timeout: the remote process gets `SIGTERM` through the SSH channel and
-  5 s to exit (its last output is still shown), then the channel is closed.
+  5 s to exit (its last output is still shown), then the channel is closed. That signal
+  can't reach root's processes, so sudo commands get a small watcher that runs as root
+  and terminates their process group when Patchbay writes a cancel line to stdin.
   Servers still waiting for a slot are skipped immediately.
 - Targets: ticked servers, or the focused server if none is ticked. Commands are
   offered if they apply to at least one target; servers they don't apply to (tags)
@@ -157,7 +159,7 @@ and leaves the door open for a `patchbay` CLI later.
   from memory and keyring, and the user is asked again.
 - sudo: `sudo -n true` decides whether a password is needed (locale-independent).
   If so, the stored sudo password is verified with `sudo -S -k -p '' true` and the
-  command runs as `sudo -S -p '' sh -c 'exec </dev/null; <script>'` with the password
+  command runs as `sudo -S -p '' sh -c '<cancel watcher>; <script>'` (stdin: /dev/null) with the password
   on stdin – it never appears in argv, and the script can't read it from stdin.
 - Servers pane: tag chips select/deselect all servers with that tag.
 - Tests: fake `sudo` in the test sshd covers needs-password, wrong password

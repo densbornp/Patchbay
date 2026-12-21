@@ -105,6 +105,8 @@ while [ $# -gt 0 ]; do
   case "$1" in -n) nopw=1;; -S) readpw=1;; -k) ;; -p) shift;; *) break;; esac
   shift
 done
+# Like root's processes, a command in its own session can't be reached by sshd's SIGTERM.
+[ -f "$FAKE_SUDO_DIR/isolate" ] && set -- setsid -w "$@"
 [ -f "$FAKE_SUDO_DIR/nopasswd" ] && exec "$@"
 if [ $nopw = 1 ]; then echo "sudo: a password is required" >&2; exit 1; fi
 if [ $readpw = 1 ]; then
@@ -509,6 +511,64 @@ async fn sudo_without_password_needs_no_secret() {
     let (status, lines) = run_sudo(&sshd, &srv, &secrets, "echo 'it''s' ok").await;
     assert_eq!(status, RunStatus::Success);
     assert_eq!(lines, vec![OutputLine::Stdout("its ok".into())]);
+
+    // `wait` must not wait for Patchbay's own cancel watcher.
+    let (status, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_sudo(&sshd, &srv, &secrets, "sleep 0.1 & wait"),
+    )
+    .await
+    .expect("`wait` hangs");
+    assert_eq!(status, RunStatus::Success);
+}
+
+/// SIGTERM through the SSH channel doesn't reach root's processes, so sudo commands
+/// need their own way to be stopped, including the children of the script.
+#[cfg(target_os = "linux")] // needs `setsid`
+#[tokio::test]
+async fn cancel_terminates_sudo_commands() {
+    let sshd = sshd_or_skip!();
+    std::fs::write(sshd.dir.join("isolate"), "").unwrap();
+    for nopasswd in [false, true] {
+        if nopasswd {
+            std::fs::write(sshd.dir.join("nopasswd"), "").unwrap();
+        }
+        let srv = trusted_server(&sshd);
+        let pid_file = sshd.dir.join("child.pid");
+        let mut cmd = command(&format!(
+            "sh -c 'echo $$ > {}; exec sleep 30'; echo not-reached",
+            pid_file.display()
+        ));
+        cmd.sudo = true;
+        let req = request(&sshd, srv.clone(), cmd);
+        req.secrets
+            .set(srv.id, SecretKind::SudoPassword, "sudopw".into(), false)
+            .unwrap();
+        let (tx, rx) = mpsc::channel(1024);
+        let cancel = CancellationToken::new();
+        tokio::spawn(run_on_server(req, tx, cancel.clone()));
+        let collector = tokio::spawn(collect(rx));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let pid = std::fs::read_to_string(&pid_file).expect("command started");
+        cancel.cancel();
+        let events = collector.await.unwrap();
+
+        assert_eq!(statuses(&events), vec![RunStatus::Cancelled]);
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                ExecEvent::Output {
+                    line: OutputLine::Stdout(_),
+                    ..
+                }
+            )),
+            "{events:#?}"
+        );
+        assert!(
+            !Path::new("/proc").join(pid.trim()).exists(),
+            "the script's child is still running"
+        );
+    }
 }
 
 /// Runs `script` with a given pool, returns the status.

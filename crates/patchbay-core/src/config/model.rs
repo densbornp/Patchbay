@@ -139,12 +139,18 @@ pub fn example_commands() -> Vec<CommandTemplate> {
     vec![
         example(
             "Update Debian based servers",
-            "apt-get update && apt-get upgrade -y && apt-get autoremove -y",
+            // Unattended: no questions; keep config files the admin has changed.
+            "export DEBIAN_FRONTEND=noninteractive && apt-get update && \
+             apt-get -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+             upgrade -y && apt-get autoremove -y",
             "debian",
         ),
         example(
             "Update Fedora based servers",
-            "dnf upgrade --refresh -y && flatpak update -y && dnf needs-restarting",
+            // needs-restarting exits with 1 if a reboot is recommended: not a failure.
+            "dnf upgrade --refresh -y && \
+             if command -v flatpak >/dev/null; then flatpak update -y; fi && \
+             { dnf needs-restarting || true; }",
             "fedora",
         ),
     ]

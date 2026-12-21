@@ -153,6 +153,12 @@ impl HistoryStore {
                 .data_dir()
                 .join("history")
         };
+        // Folders created by older versions may be readable by other users.
+        if dir.is_dir()
+            && let Err(e) = make_private(&dir)
+        {
+            tracing::warn!(?dir, error = %e, "could not restrict access to the history");
+        }
         Ok(Self::at(dir, Self::DEFAULT_KEEP))
     }
 
@@ -163,10 +169,11 @@ impl HistoryStore {
     /// Saves (or overwrites) a job, then deletes the oldest beyond `keep`.
     pub async fn save(&self, record: &JobRecord) -> Result<PathBuf> {
         tokio::fs::create_dir_all(&self.dir).await?;
+        make_private(&self.dir)?;
         let path = self.dir.join(record.file_name());
         let json = serde_json::to_vec(record).map_err(|e| Error::Config(e.to_string()))?;
         let tmp = path.with_extension("json.tmp");
-        tokio::fs::write(&tmp, json).await?;
+        write_private(&tmp, &json).await?;
         tokio::fs::rename(&tmp, &path).await?;
         self.prune().await?;
         Ok(path)
@@ -210,6 +217,33 @@ impl HistoryStore {
         }
         Ok(out)
     }
+}
+
+/// Command output can contain sensitive data: only the user may enter the folder.
+/// (On Windows the user's profile folder is already private.)
+fn make_private(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Writes a new file that only the user can read.
+async fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    // A leftover from a crash would keep its old permissions.
+    let _ = tokio::fs::remove_file(path).await;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(path).await?;
+    file.write_all(data).await?;
+    file.flush().await
 }
 
 pub async fn load(path: &Path) -> Result<JobRecord> {
@@ -294,6 +328,22 @@ mod tests {
         store.save(&r).await.unwrap();
         let list = store.list().await.unwrap();
         assert_eq!((list.len(), list[0].succeeded), (1, 1));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_the_user_can_read_history() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = std::env::temp_dir().join(format!("patchbay-hist-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = HistoryStore::at(&dir, 3)
+            .save(&record(1, true))
+            .await
+            .unwrap();
+        assert_eq!((mode(&dir), mode(&path)), (0o700, 0o600));
         let _ = std::fs::remove_dir_all(dir);
     }
 

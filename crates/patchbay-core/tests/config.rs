@@ -87,13 +87,17 @@ async fn first_start_has_the_example_commands() {
         [
             (
                 "Update Debian based servers",
-                "apt-get update && apt-get upgrade -y && apt-get autoremove -y",
+                "export DEBIAN_FRONTEND=noninteractive && apt-get update && \
+             apt-get -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+             upgrade -y && apt-get autoremove -y",
                 true,
                 vec!["debian".to_string()]
             ),
             (
                 "Update Fedora based servers",
-                "dnf upgrade --refresh -y && flatpak update -y && dnf needs-restarting",
+                "dnf upgrade --refresh -y && \
+             if command -v flatpak >/dev/null; then flatpak update -y; fi && \
+             { dnf needs-restarting || true; }",
                 true,
                 vec!["fedora".to_string()]
             ),

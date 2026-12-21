@@ -34,7 +34,7 @@ only_tags = ["debian"]
 
 [[command]]
 name = "Upgrade (apt)"
-script = "DEBIAN_FRONTEND=noninteractive apt-get -y upgrade"
+script = "DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade"
 sudo = true
 confirm = true
 only_tags = ["debian"]
@@ -48,7 +48,7 @@ only_tags = ["fedora"]
 
 [[command]]
 name = "Reboot required?"
-script = "test -f /var/run/reboot-required && echo 'yes' || needs-restarting -r || echo 'no'"
+script = "if [ -f /var/run/reboot-required ]; then echo yes; elif command -v dnf >/dev/null; then dnf needs-restarting -r || true; else echo no; fi"
 
 [[command]]
 name = "Uptime / load"
