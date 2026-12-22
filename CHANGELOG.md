@@ -4,7 +4,7 @@ User-facing changes per version. The section of a version becomes the text of it
 GitHub release and is shown in the app's "Update available" dialog, so write it for
 users. Markdown works (headings, lists, **bold**, `code`, links).
 
-## Unreleased
+## 1.2.0 - 2026-12-22
 
 ### Added
 - **Server status**: "Check all" shows for every server how many updates are waiting, how
