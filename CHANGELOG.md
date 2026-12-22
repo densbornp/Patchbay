@@ -4,7 +4,7 @@ User-facing changes per version. The section of a version becomes the text of it
 GitHub release and is shown in the app's "Update available" dialog, so write it for
 users. Markdown works (headings, lists, **bold**, `code`, links).
 
-## Unreleased
+## 1.2.1 - 2026-12-22
 
 ### Fixed
 - Looking for updates keeps working when the access token built into Patchbay has expired.
