@@ -3,7 +3,7 @@ use iced::{Alignment, Element, Font, Length, Theme};
 use patchbay_core::SecretKind;
 use patchbay_core::exec::RunStatus;
 
-use super::dialog::frame;
+use super::dialog::{fit_window, frame, scroll_body};
 use super::ui;
 use crate::app::App;
 use crate::forms::{AuthKind, CommandForm, ServerForm, TestState};
@@ -73,6 +73,10 @@ fn footer<'a>(
 }
 
 pub fn server<'a>(app: &'a App, f: &'a ServerForm) -> Element<'a, Message> {
+    fit_window(move |height| server_dialog(app, f, height))
+}
+
+fn server_dialog<'a>(app: &'a App, f: &'a ServerForm, height: f32) -> Element<'a, Message> {
     let sf = |m: fn(String) -> S| move |v| Message::ServerForm(m(v));
     let mut body = column![
         row![
@@ -107,6 +111,21 @@ pub fn server<'a>(app: &'a App, f: &'a ServerForm) -> Element<'a, Message> {
         .spacing(12),
     ]
     .spacing(14);
+
+    let options = jump_options(app, f.id);
+    if options.len() > 1 {
+        let current = options.iter().find(|o| o.id == f.jump_host).cloned();
+        body = body.push(ui::field(
+            "Connect through (jump host)",
+            pick_list(options, current, |o| Message::ServerForm(S::JumpHost(o.id)))
+                .placeholder("Unknown server")
+                .padding([8, 10])
+                .text_size(14)
+                .style(style::pick_list)
+                .menu_style(style::menu)
+                .width(Length::Fill),
+        ));
+    }
 
     if f.auth == AuthKind::KeyFile {
         body = body.push(ui::field(
@@ -171,7 +190,7 @@ pub fn server<'a>(app: &'a App, f: &'a ServerForm) -> Element<'a, Message> {
         } else {
             "Edit server"
         },
-        body,
+        scroll_body(body, height),
         footer(
             f.is_new,
             f.confirm_delete,
@@ -181,6 +200,39 @@ pub fn server<'a>(app: &'a App, f: &'a ServerForm) -> Element<'a, Message> {
         ),
         620.0,
     )
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct JumpOption {
+    id: Option<uuid::Uuid>,
+    name: String,
+}
+
+impl std::fmt::Display for JumpOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
+/// Servers that can be the jump host of `server`: all that don't go through it themselves.
+fn jump_options(app: &App, server: uuid::Uuid) -> Vec<JumpOption> {
+    let direct = JumpOption {
+        id: None,
+        name: "None, connect directly".into(),
+    };
+    let possible = app.config.servers.iter().filter(|s| {
+        s.id != server
+            && app
+                .config
+                .jump_hosts(s)
+                .is_ok_and(|chain| chain.iter().all(|j| j.id != server))
+    });
+    std::iter::once(direct)
+        .chain(possible.map(|s| JumpOption {
+            id: Some(s.id),
+            name: s.name.clone(),
+        }))
+        .collect()
 }
 
 fn test_result(state: &TestState) -> Option<Element<'_, Message>> {
@@ -219,7 +271,15 @@ fn test_result(state: &TestState) -> Option<Element<'_, Message>> {
             RunStatus::Failed { error } | RunStatus::AuthFailed { error } => {
                 ui::banner(Icon::Alert, error.as_str(), bad)
             }
-            other => ui::banner(Icon::Alert, format!("{other:?}"), bad),
+            RunStatus::JumpHost { name, .. } => ui::banner(
+                Icon::Alert,
+                format!(
+                    "Test the connection to {name} first: {}.",
+                    patchbay_core::history::describe(status)
+                ),
+                bad,
+            ),
+            other => ui::banner(Icon::Alert, patchbay_core::history::describe(other), bad),
         },
     })
 }
@@ -259,6 +319,11 @@ pub fn command(f: &CommandForm) -> Element<'_, Message> {
                 .on_toggle(|v| Message::CommandForm(C::Confirm(v))),
         ]
         .spacing(20),
+        checkbox(f.wait_for_restart)
+            .label("Restarts the server: wait until it is back")
+            .size(15)
+            .text_size(13)
+            .on_toggle(|v| Message::CommandForm(C::WaitForRestart(v))),
         row![
             ui::field(
                 "Timeout (seconds)",

@@ -59,4 +59,5 @@ name = "Reboot"
 script = "systemctl reboot"
 sudo = true
 confirm = true
+wait_for_restart = true   # done once the server is back
 timeout_secs = 30

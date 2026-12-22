@@ -4,6 +4,38 @@ User-facing changes per version. The section of a version becomes the text of it
 GitHub release and is shown in the app's "Update available" dialog, so write it for
 users. Markdown works (headings, lists, **bold**, `code`, links).
 
+## Unreleased
+
+### Added
+- **Server status**: "Check all" shows for every server how many updates are waiting, how
+  many of them fix security problems, and whether it needs a restart. Select everything
+  that needs updates with one click, then run your update command. Works with apt,
+  dnf, zypper, pacman and apk (the last two don't tell which updates are security fixes).
+  Checking needs sudo, but installs nothing. Shortcut: `Ctrl+R`.
+- **Restart and wait**: restart the servers that need it from the server status. Patchbay
+  waits until each one is really back before it reports success.
+- Your own commands can do the same: tick "Restarts the server: wait until it is back" in
+  the command editor. How long to wait is in the settings (15 minutes by default).
+- **Scheduled checks**: let Patchbay check all servers every few hours, every day or every
+  week while it is open (Settings → Server status, off by default). A notification tells
+  you when there is something new.
+- **One server first**: when running a command on several servers, tick "Try … first" in
+  the confirmation. The others start once it succeeded, and as soon as a server fails no
+  more are started.
+- **Jump hosts**: reach servers through another server ("Connect through" in the server
+  editor). Import from `~/.ssh/config` understands `ProxyJump`.
+
+### Fixed
+- Commands that ran longer than about five minutes could lose their connection in the
+  middle and were shown as failed. On the server, such a command may have been
+  interrupted, so check servers where a long update failed with "connection closed without
+  exit status".
+
+### Changed
+- Servers you log in to as root no longer need `sudo` installed.
+- The Debian example command for new users now also installs updates that need additional
+  packages, such as new kernels.
+
 ## 1.1.2 - 2026-12-21
 
 ### Fixed

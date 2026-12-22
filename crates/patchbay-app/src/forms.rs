@@ -53,6 +53,7 @@ pub struct ServerForm {
     pub port: String,
     pub user: String,
     pub auth: AuthKind,
+    pub jump_host: Option<Uuid>,
     pub key_path: String,
     pub tags: String,
     /// New login password / key passphrase; empty = keep the stored one.
@@ -77,6 +78,7 @@ impl ServerForm {
                 .or_else(|_| std::env::var("USERNAME"))
                 .unwrap_or_default(),
             auth: AuthKind::Agent,
+            jump_host: None,
             key_path: "~/.ssh/id_ed25519".into(),
             tags: String::new(),
             secret: String::new(),
@@ -104,6 +106,7 @@ impl ServerForm {
             auth,
             key_path,
             tags: server.tags.join(", "),
+            jump_host: server.jump_host,
             ..Self::new(remember)
         }
     }
@@ -149,7 +152,7 @@ impl ServerForm {
         if !errors.is_empty() {
             return Err(errors);
         }
-        Ok(Server {
+        let server = Server {
             id: self.id,
             name: name.into(),
             host: host.into(),
@@ -157,7 +160,10 @@ impl ServerForm {
             user: self.user.trim().into(),
             auth,
             tags: split_tags(&self.tags),
-        })
+            jump_host: self.jump_host,
+        };
+        config.jump_hosts(&server).map_err(|e| vec![e])?;
+        Ok(server)
     }
 }
 
@@ -169,6 +175,7 @@ pub struct CommandForm {
     pub script: text_editor::Content,
     pub sudo: bool,
     pub confirm: bool,
+    pub wait_for_restart: bool,
     pub timeout: String,
     pub only_tags: String,
     pub confirm_delete: bool,
@@ -185,6 +192,7 @@ impl CommandForm {
             script: text_editor::Content::new(),
             sudo: false,
             confirm: false,
+            wait_for_restart: false,
             timeout: String::new(),
             only_tags: String::new(),
             confirm_delete: false,
@@ -201,6 +209,7 @@ impl CommandForm {
             script: text_editor::Content::with_text(&c.script),
             sudo: c.sudo,
             confirm: c.confirm,
+            wait_for_restart: c.wait_for_restart,
             timeout: c.timeout_secs.map(|t| t.to_string()).unwrap_or_default(),
             only_tags: c.only_tags.join(", "),
             ..Self::new()
@@ -245,6 +254,7 @@ impl CommandForm {
             confirm: self.confirm,
             timeout_secs,
             only_tags: split_tags(&self.only_tags),
+            wait_for_restart: self.wait_for_restart,
         })
     }
 }
@@ -267,7 +277,9 @@ pub struct SettingsForm {
     pub max_parallel: String,
     pub connect_timeout: String,
     pub command_timeout: String,
+    pub restart_timeout: String,
     pub check_updates: bool,
+    pub server_check_hours: u64,
     pub errors: Vec<String>,
 }
 
@@ -278,7 +290,9 @@ impl SettingsForm {
             max_parallel: config.settings.max_parallel.to_string(),
             connect_timeout: config.settings.connect_timeout_secs.to_string(),
             command_timeout: config.settings.command_timeout_secs.to_string(),
+            restart_timeout: config.settings.restart_timeout_secs.to_string(),
             check_updates: config.settings.check_updates,
+            server_check_hours: config.settings.server_check_hours,
             errors: vec![],
         }
     }
@@ -295,6 +309,7 @@ impl SettingsForm {
         let max_parallel = num(&self.max_parallel, "Parallel connections", 256) as usize;
         let connect_timeout_secs = num(&self.connect_timeout, "Connect timeout", 600);
         let command_timeout_secs = num(&self.command_timeout, "Command timeout", 86_400);
+        let restart_timeout_secs = num(&self.restart_timeout, "Restart timeout", 86_400);
         if !errors.is_empty() {
             return Err(errors);
         }
@@ -302,6 +317,8 @@ impl SettingsForm {
             max_parallel,
             connect_timeout_secs,
             command_timeout_secs,
+            restart_timeout_secs,
+            server_check_hours: self.server_check_hours,
             check_updates: self.check_updates,
         })
     }

@@ -20,6 +20,36 @@ Download a package for your system from the
 To build from source: `cargo build --release -p patchbay` (binary in `target/release/`).
 See [docs/RELEASING.md](docs/RELEASING.md) for packaging.
 
+## Server status
+
+**Check all** (`Ctrl+R`) looks for updates on every server, or on the ticked ones, and
+shows pending updates, security updates and whether a restart is needed. It refreshes the
+package lists with sudo but installs nothing. Supported: apt, dnf, zypper,
+pacman and apk.
+
+From there you can select all servers with updates, or restart those that need it.
+Patchbay waits until a restarted server is back. For your own commands that restart a
+server, tick "Restarts the server: wait until it is back" (`wait_for_restart = true` in the
+config file). After a command that ran with sudo, a server's status is marked as outdated
+until the next check.
+
+Settings → Server status turns on regular checks while Patchbay is open, with a desktop
+notification when there is something new. These checks never ask for passwords, so store
+them in the keyring (or use an SSH agent and passwordless sudo).
+
+## Several servers
+
+Running a command on several servers asks for confirmation. Tick **Try … first** there to
+start with one server: the others follow once it succeeded, and no more are started as
+soon as one fails.
+
+## Jump hosts
+
+If a server is only reachable through another one, add that one first and pick it under
+**Connect through** in the server editor. All servers behind a jump host share its
+connection. Hosts with `ProxyJump` can be imported from `~/.ssh/config`. In the config file
+it's `jump_host = "<id of the other server>"`.
+
 ## Sharing commands
 
 The import and export buttons above the command list save all commands to a JSON
@@ -64,6 +94,7 @@ scale = 1.0           # 0.9 compact, 1.0 normal, 1.15 large
 |---|---|
 | `Ctrl+A` / `Ctrl+Shift+A` | Select all servers / none |
 | `Ctrl+N` / `Ctrl+Shift+N` | Add server / add command |
+| `Ctrl+R` | Check the ticked servers (or all) for updates |
 | `Ctrl+H` | History |
 | `Ctrl+Shift+C` | Copy output |
 | `Ctrl+E` | Export output |
@@ -91,7 +122,7 @@ PATCHBAY_CONFIG=target/dev-sshd/patchbay.toml cargo run -p patchbay
 ```
 
 For UI work, the `screenshot` feature renders a scene to a PNG and exits
-(scenes: `main`, `run`, `terminal`, `follow`, `paused`, `other`, `confirm`, `settings`, `server`, `command`, `history`, `update`, `badge`, `downloading`, `update-settings`, `changelog`, `changelog-update`, `import-commands`, `menu`):
+(scenes: `main`, `run`, `terminal`, `follow`, `paused`, `other`, `confirm`, `settings`, `server`, `command`, `history`, `update`, `badge`, `downloading`, `update-settings`, `changelog`, `changelog-update`, `import-commands`, `overview`, `check`, `menu`):
 
 ```bash
 PATCHBAY_CONFIG=target/dev-sshd/patchbay.toml PATCHBAY_SCREENSHOT=shot.png \

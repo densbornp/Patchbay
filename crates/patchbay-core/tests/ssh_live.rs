@@ -118,8 +118,18 @@ exit 1
 "#,
     )
     .unwrap();
+    // Fake `cat`: the file `boot_id`, if it exists, stands in for the kernel's boot id.
+    std::fs::write(
+        bin.join("cat"),
+        "#!/bin/sh\nPATH=/usr/bin:/bin\nif [ \"$1\" = /proc/sys/kernel/random/boot_id ] && \
+         [ -f \"$FAKE_SUDO_DIR/boot_id\" ]; then exec cat \"$FAKE_SUDO_DIR/boot_id\"; fi\n\
+         exec cat \"$@\"\n",
+    )
+    .unwrap();
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(bin.join("sudo"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    for tool in ["sudo", "cat"] {
+        std::fs::set_permissions(bin.join(tool), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -151,6 +161,7 @@ fn server(sshd: &TestSshd, key: &str) -> Server {
             path: sshd.dir.join(key).display().to_string(),
         },
         tags: vec![],
+        jump_host: None,
     }
 }
 
@@ -193,6 +204,7 @@ fn request(sshd: &TestSshd, server: Server, command: CommandTemplate) -> RunRequ
     RunRequest {
         job: uuid::Uuid::new_v4(),
         server,
+        jump_hosts: vec![],
         command,
         settings: Settings::default(),
         known_hosts: known_hosts(sshd),
@@ -571,6 +583,105 @@ async fn cancel_terminates_sudo_commands() {
     }
 }
 
+/// Runs a command with `wait_for_restart` on a fake server whose boot id is "one".
+async fn run_restart(script: &str, limit_secs: u64) -> Option<(RunStatus, Vec<ExecEvent>)> {
+    let sshd = start_sshd()?;
+    let boot_id = sshd.dir.join("boot_id");
+    std::fs::write(&boot_id, "one\n").unwrap();
+    let mut cmd = command(&script.replace("BOOT_ID", &boot_id.display().to_string()));
+    cmd.wait_for_restart = true;
+    let mut req = request(&sshd, trusted_server(&sshd), cmd);
+    req.settings.restart_timeout_secs = limit_secs;
+    let (tx, rx) = mpsc::channel(1024);
+    tokio::spawn(run_on_server(req, tx, CancellationToken::new()));
+    let events = collect(rx).await;
+    Some((statuses(&events).pop().unwrap(), events))
+}
+
+#[tokio::test]
+async fn restart_waits_for_a_new_boot() {
+    // "Restarts" after 4 s; the first attempts still see the old boot id.
+    let script = "(sleep 4; echo two > BOOT_ID) >/dev/null 2>&1 & echo bye";
+    let started = std::time::Instant::now();
+    let Some((status, events)) = run_restart(script, 30).await else {
+        return;
+    };
+    assert_eq!(status, RunStatus::Success, "{events:#?}");
+    assert!(started.elapsed() >= Duration::from_secs(4));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ExecEvent::Restarting { .. }))
+    );
+}
+
+/// Like a real reboot: the connection dies while the command runs, and for a while
+/// nothing listens on the port.
+#[tokio::test]
+async fn restart_survives_lost_and_refused_connections() {
+    let mut sshd = sshd_or_skip!();
+    std::fs::write(sshd.dir.join("boot_id"), "one\n").unwrap();
+    let mut cmd = command("echo going down; sleep 30");
+    cmd.wait_for_restart = true;
+    let req = request(&sshd, trusted_server(&sshd), cmd);
+    let (tx, rx) = mpsc::channel(1024);
+    tokio::spawn(run_on_server(req, tx, CancellationToken::new()));
+    let collector = tokio::spawn(collect(rx));
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    sshd.drop_connections();
+    let _ = sshd.child.kill();
+    let _ = sshd.child.wait();
+    std::fs::write(sshd.dir.join("boot_id"), "two\n").unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let path = SSHD_CANDIDATES
+        .iter()
+        .find(|p| Path::new(p).exists())
+        .unwrap();
+    sshd.child = spawn_sshd(Path::new(path), &sshd.dir).unwrap();
+
+    let events = tokio::time::timeout(Duration::from_secs(20), collector)
+        .await
+        .expect("keeps waiting")
+        .unwrap();
+    assert_eq!(statuses(&events), [RunStatus::Success], "{events:#?}");
+}
+
+/// The server vanishes without closing the connection: the command runs into its timeout,
+/// but the restart was successful.
+#[tokio::test]
+async fn restart_counts_even_if_the_command_timed_out() {
+    let sshd = sshd_or_skip!();
+    let boot_id = sshd.dir.join("boot_id");
+    std::fs::write(&boot_id, "one\n").unwrap();
+    let mut cmd = command(&format!("echo two > {}; sleep 30", boot_id.display()));
+    cmd.wait_for_restart = true;
+    cmd.timeout_secs = Some(1);
+    let req = request(&sshd, trusted_server(&sshd), cmd);
+    let (tx, rx) = mpsc::channel(1024);
+    tokio::spawn(run_on_server(req, tx, CancellationToken::new()));
+    assert_eq!(statuses(&collect(rx).await), [RunStatus::Success]);
+}
+
+#[tokio::test]
+async fn restart_that_does_not_happen_is_a_failure() {
+    let Some((status, _)) = run_restart("echo nothing", 1).await else {
+        return;
+    };
+    assert!(
+        matches!(&status, RunStatus::Failed { error } if error.contains("did not restart")),
+        "{status:?}"
+    );
+    // The command itself failed: no waiting.
+    let (status, events) = run_restart("exit 3", 30).await.unwrap();
+    assert_eq!(status, RunStatus::ExitCode { code: 3 });
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, ExecEvent::Restarting { .. }))
+    );
+}
+
 /// Runs `script` with a given pool, returns the status.
 async fn run_pooled(
     sshd: &TestSshd,
@@ -644,4 +755,88 @@ async fn pool_evicts_idle_connections() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(pool.evict_idle(), 1);
     assert_eq!(pool.open_connections(), 0);
+}
+
+/// A command may run longer than the idle timeout; its connection is not idle.
+#[tokio::test]
+async fn pool_keeps_connections_in_use() {
+    let sshd = sshd_or_skip!();
+    let srv = trusted_server(&sshd);
+    let pool = Arc::new(SessionPool::new(Duration::from_millis(200)));
+    let evict = {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            pool.evict_idle()
+        })
+    };
+    let status = run_pooled(&sshd, &srv, &pool, "sleep 2; echo done").await;
+    assert_eq!(status, RunStatus::Success);
+    assert_eq!(evict.await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn jump_host_is_shared_and_stays_open() {
+    let sshd = sshd_or_skip!();
+    let jump = trusted_server(&sshd);
+    let pool = Arc::new(SessionPool::new(Duration::from_millis(200)));
+    for _ in 0..2 {
+        let mut srv = server(&sshd, "client_key");
+        srv.jump_host = Some(jump.id);
+        // The server sees the jump host's connection, not ours.
+        let mut req = request(&sshd, srv, command("sleep 1; echo ok"));
+        req.jump_hosts = vec![jump.clone()];
+        req.pool = pool.clone();
+        let (tx, rx) = mpsc::channel(1024);
+        tokio::spawn(run_on_server(req, tx, CancellationToken::new()));
+        let events = tokio::spawn(collect(rx));
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        pool.evict_idle(); // must leave both connections alone, they are in use
+        assert_eq!(statuses(&events.await.unwrap()), [RunStatus::Success]);
+    }
+    assert_eq!(pool.connects(), 3, "one jump host, two servers");
+
+    // The jump host's connection died: reconnect instead of failing.
+    sshd.drop_connections();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut req = request(&sshd, server(&sshd, "client_key"), command("true"));
+    req.jump_hosts = vec![jump];
+    req.pool = pool;
+    let (tx, rx) = mpsc::channel(1024);
+    tokio::spawn(run_on_server(req, tx, CancellationToken::new()));
+    assert_eq!(statuses(&collect(rx).await), [RunStatus::Success]);
+}
+
+#[tokio::test]
+async fn jump_host_problems_name_the_jump_host() {
+    let sshd = sshd_or_skip!();
+    let srv = trusted_server(&sshd);
+    let mut jump = server(&sshd, "client_key_enc");
+    jump.name = "bastion".into();
+    let run = async |jump: &Server, secret: Option<&str>| {
+        let mut req = request(&sshd, srv.clone(), command("true"));
+        req.jump_hosts = vec![jump.clone()];
+        if let Some(s) = secret {
+            let kind = SecretKind::KeyPassphrase;
+            req.secrets.set(jump.id, kind, s.into(), false).unwrap();
+        }
+        let (tx, rx) = mpsc::channel(1024);
+        tokio::spawn(run_on_server(req, tx, CancellationToken::new()));
+        statuses(&collect(rx).await).pop().unwrap()
+    };
+    let kind = SecretKind::KeyPassphrase;
+    let expect = |problem| RunStatus::JumpHost {
+        server: jump.id,
+        name: "bastion".into(),
+        problem: Box::new(problem),
+    };
+    assert_eq!(
+        run(&jump, None).await,
+        expect(RunStatus::NeedsSecret { kind })
+    );
+    assert_eq!(
+        run(&jump, Some("wrong")).await,
+        expect(RunStatus::SecretRejected { kind })
+    );
+    assert_eq!(run(&jump, Some("s3cret")).await, RunStatus::Success);
 }

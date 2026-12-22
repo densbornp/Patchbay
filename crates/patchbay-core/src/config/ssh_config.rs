@@ -15,8 +15,10 @@ pub struct SshHost {
     pub user: Option<String>,
     pub port: Option<u16>,
     pub identity_file: Option<String>,
-    /// Set if the host is only reachable through a jump host (not supported yet).
+    /// The jump host(s) this host is only reachable through.
     pub proxy_jump: Option<String>,
+    /// A command that makes the connection (not supported).
+    pub proxy_command: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -83,9 +85,8 @@ pub fn parse(text: &str) -> Vec<SshHost> {
                 user: get("user"),
                 port: get("port").and_then(|p| p.parse().ok()),
                 identity_file: get("identityfile"),
-                proxy_jump: get("proxyjump")
-                    .or_else(|| get("proxycommand"))
-                    .filter(|v| v != "none"),
+                proxy_jump: get("proxyjump").filter(|v| v != "none"),
+                proxy_command: get("proxycommand").filter(|v| v != "none"),
                 alias,
             }
         })

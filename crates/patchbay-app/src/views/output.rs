@@ -32,7 +32,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
         }));
     }
 
+    if app.job.is_some() && !app.config.servers.is_empty() {
+        pane = pane.push(switch(app.overview));
+    }
     let content: Element<'_, Message> = match &app.job {
+        _ if app.show_overview() => super::overview::view(app),
         None => empty_state(),
         Some(job) => column![header(job), tabs(job), body(job, app.output_paused)]
             .spacing(12)
@@ -51,6 +55,19 @@ pub fn view(app: &App) -> Element<'_, Message> {
             },
             ..Default::default()
         })
+        .into()
+}
+
+/// Server status | Output
+fn switch<'a>(overview: bool) -> Element<'a, Message> {
+    let tab = |label: &'a str, on: bool| {
+        button(text(label).size(13))
+            .padding([5, 12])
+            .style(style::pill(overview == on))
+            .on_press(Message::ShowOverview(on))
+    };
+    row![tab("Server status", true), tab("Output", false)]
+        .spacing(2)
         .into()
 }
 
@@ -270,20 +287,26 @@ fn tabs(job: &JobView) -> Element<'_, Message> {
     .into()
 }
 
-fn phase_color(phase: &RunPhase) -> fn(&Theme) -> Color {
+pub fn phase_color(phase: &RunPhase) -> fn(&Theme) -> Color {
     match phase {
         RunPhase::Queued => |t| style::alpha(style::muted(t), 0.5),
-        RunPhase::Connecting | RunPhase::Running => |t| t.palette().primary,
+        RunPhase::Connecting | RunPhase::Running | RunPhase::Restarting => |t| t.palette().primary,
         RunPhase::Done(RunStatus::Success, _) => |t| t.palette().success,
-        RunPhase::Done(
-            RunStatus::HostKeyUnknown { .. }
-            | RunStatus::NeedsSecret { .. }
-            | RunStatus::SecretRejected { .. }
-            | RunStatus::Cancelled,
-            _,
-        ) => |t| t.palette().warning,
+        RunPhase::Done(RunStatus::Skipped, _) => |t| style::alpha(style::muted(t), 0.5),
+        RunPhase::Done(status, _) if needs_attention(status) => |t| t.palette().warning,
         RunPhase::Done(..) => |t| t.palette().danger,
     }
+}
+
+/// Not really a failure: the user has to do something, or stopped it.
+pub fn needs_attention(status: &RunStatus) -> bool {
+    matches!(
+        status.problem(),
+        RunStatus::HostKeyUnknown { .. }
+            | RunStatus::NeedsSecret { .. }
+            | RunStatus::SecretRejected { .. }
+            | RunStatus::Cancelled
+    )
 }
 
 fn body(job: &JobView, paused: bool) -> Element<'_, Message> {
@@ -350,13 +373,16 @@ fn summary(job: &JobView) -> Element<'_, Message> {
 }
 
 /// Status as a coloured pill with a short text.
-fn status_badge(phase: &RunPhase) -> Element<'_, Message> {
+pub fn status_badge(phase: &RunPhase) -> Element<'_, Message> {
     let warn = |t: &Theme| t.palette().warning;
     let bad = |t: &Theme| t.palette().danger;
     match phase {
         RunPhase::Queued => ui::badge(Some(Icon::Clock), "Waiting", style::muted),
         RunPhase::Connecting => ui::badge(None, "Connecting…", |t: &Theme| t.palette().primary),
         RunPhase::Running => ui::badge(None, "Running…", |t: &Theme| t.palette().primary),
+        RunPhase::Restarting => ui::badge(Some(Icon::Rerun), "Restarting…", |t: &Theme| {
+            t.palette().primary
+        }),
         RunPhase::Done(status, _) => match status {
             RunStatus::Success => {
                 ui::badge(Some(Icon::Check), "exit 0", |t: &Theme| t.palette().success)
@@ -364,6 +390,11 @@ fn status_badge(phase: &RunPhase) -> Element<'_, Message> {
             RunStatus::ExitCode { code } => ui::badge(None, format!("exit {code}"), bad),
             RunStatus::TimedOut => ui::badge(Some(Icon::Clock), "timed out", bad),
             RunStatus::Cancelled => ui::badge(None, "cancelled", warn),
+            RunStatus::Skipped => ui::badge(None, "skipped", style::muted),
+            RunStatus::JumpHost { .. } => text(patchbay_core::history::describe(status))
+                .size(12)
+                .style(text::danger)
+                .into(),
             RunStatus::Failed { error } | RunStatus::AuthFailed { error } => {
                 text(error.as_str()).size(12).style(text::danger).into()
             }
@@ -394,6 +425,12 @@ fn status_detail(phase: &RunPhase) -> Option<String> {
         RunPhase::Done(RunStatus::Failed { error } | RunStatus::AuthFailed { error }, _) => {
             Some(error.clone())
         }
+        RunPhase::Done(status @ RunStatus::JumpHost { .. }, _) => {
+            Some(patchbay_core::history::describe(status))
+        }
+        RunPhase::Done(RunStatus::Skipped, _) => {
+            Some("Not started, because the command failed on another server before.".into())
+        }
         _ => None,
     }
 }
@@ -414,6 +451,7 @@ fn terminal(server: Uuid, run: &ServerRun, paused: bool) -> Element<'_, Message>
                 RunPhase::Queued => "Waiting for a free slot…",
                 RunPhase::Connecting => "Connecting…",
                 RunPhase::Running => "Running…",
+                RunPhase::Restarting => "Restarting…",
                 RunPhase::Done(..) => "(no output)",
             })
             .font(Font::MONOSPACE)

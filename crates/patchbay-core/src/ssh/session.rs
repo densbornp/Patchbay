@@ -43,6 +43,8 @@ const TERM_GRACE: Duration = Duration::from_secs(5);
 /// it one after another without reconnecting.
 pub struct Session {
     handle: Handle<Client>,
+    /// The jump host's connection this one runs through; kept open as long as it is used.
+    _via: Option<Arc<Session>>,
 }
 
 /// russh event handler: only verifies the host key.
@@ -75,6 +77,8 @@ pub struct ConnectOptions {
     pub known_hosts: KnownHosts,
     /// Password or key passphrase, depending on the server's auth method.
     pub secret: Option<String>,
+    /// Connection to the jump host, if the server is only reachable through one.
+    pub via: Option<Arc<Session>>,
 }
 
 impl Session {
@@ -91,7 +95,16 @@ impl Session {
             verdict: verdict.clone(),
         };
 
-        let connect = client::connect(config, (server.host.as_str(), server.port), handler);
+        let connect = async {
+            let Some(via) = &opts.via else {
+                return client::connect(config, (server.host.as_str(), server.port), handler).await;
+            };
+            let tunnel = via
+                .handle
+                .channel_open_direct_tcpip(&server.host, server.port.into(), "127.0.0.1", 0)
+                .await?;
+            client::connect_stream(config, tunnel.into_stream(), handler).await
+        };
         let result = tokio::time::timeout(opts.timeout, connect)
             .await
             .map_err(|_| Error::Connect {
@@ -121,7 +134,10 @@ impl Session {
         };
 
         auth::authenticate(&mut handle, server, opts.secret.as_deref()).await?;
-        Ok(Self { handle })
+        Ok(Self {
+            handle,
+            _via: opts.via,
+        })
     }
 
     /// Starts `command` in a new channel. `stdin` (e.g. a sudo password) is written
@@ -184,6 +200,26 @@ impl Session {
             .await?;
         let _ = drain.await;
         Ok(status)
+    }
+
+    /// Runs a short helper command and returns what it printed.
+    pub async fn exec_output(&self, command: &str) -> Result<(ExitStatus, String)> {
+        let (tx, mut rx) = mpsc::channel(16);
+        let read = tokio::spawn(async move {
+            let mut text = String::new();
+            while let Some(line) = rx.recv().await {
+                if let OutputLine::Stdout(line) = line {
+                    text.push_str(&line);
+                    text.push('\n');
+                }
+            }
+            text
+        });
+        let never = CancellationToken::new();
+        let (status, _) = self
+            .exec(command, None, tx, &never, Duration::from_secs(30))
+            .await?;
+        Ok((status, read.await.unwrap_or_default()))
     }
 
     pub async fn disconnect(&self) -> Result<()> {

@@ -5,6 +5,7 @@
 //! * [`exec`]    – running a command on one or many servers, streaming output as events
 //! * [`secrets`] – passwords/passphrases in memory and the OS keyring
 //! * [`history`] – past jobs with their output, export as text
+//! * [`status`]  – pending updates per server, from the built-in check
 //! * [`update`]  – checking GitHub releases, downloading and installing a new version
 //!
 //! The GUI crate only talks to this crate through [`exec::run_job`] and the
@@ -17,6 +18,7 @@ pub mod exec;
 pub mod history;
 pub mod secrets;
 pub mod ssh;
+pub mod status;
 pub mod update;
 
 pub use error::{Error, Result};

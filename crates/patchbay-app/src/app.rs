@@ -9,10 +9,12 @@ use patchbay_core::config::commands_file::{self, SharedCommand};
 use patchbay_core::config::ssh_config::{self, SshHost};
 use patchbay_core::config::{AuthMethod, CommandTemplate, Config, ConfigStore, Server};
 use patchbay_core::exec::{
-    ExecEvent, JobId, RunRequest, RunStatus, run_job, run_on_server, test_connection,
+    CHECK_ID, ExecEvent, JobId, RESTART_ID, RunRequest, RunStatus, builtin, run_job, run_on_server,
+    test_connection,
 };
 use patchbay_core::history::{self, HistoryStore, JobRecord, JobSummary, ServerRecord};
 use patchbay_core::ssh::{KnownHosts, OutputLine, SessionPool};
+use patchbay_core::status::{ServerStatus, StatusMap, StatusStore};
 use patchbay_core::update::Install;
 use patchbay_core::{SecretKind, SecretStore};
 use tokio_util::sync::CancellationToken;
@@ -20,6 +22,7 @@ use uuid::Uuid;
 
 use crate::forms::{CommandForm, ServerForm, SettingsForm, TestState};
 use crate::message::{CommandFormMsg, Message, NewSecrets, ServerFormMsg, SettingsMsg};
+use crate::schedule;
 use crate::terminal::TerminalText;
 use crate::update::{self, Available, CheckState, Phase};
 use crate::views;
@@ -43,6 +46,16 @@ pub struct App {
     /// Open SSH connections, reused between commands.
     pub pool: Arc<SessionPool>,
     pub history: Option<HistoryStore>,
+    /// Result of the last update check per server.
+    pub status: StatusMap,
+    pub status_store: Option<StatusStore>,
+    /// Last scheduled check, and what was known before it.
+    pub last_auto_check: Option<DateTime<Utc>>,
+    pub status_before: StatusMap,
+    /// Last choice for "one server first" in the confirm dialog.
+    pub careful: bool,
+    /// The right panel shows the server status although there is a job.
+    pub overview: bool,
     /// Short success message (e.g. "Exported to …").
     pub notice: Option<String>,
     /// Light/dark mode of the OS (for the "Follow system" theme).
@@ -128,6 +141,12 @@ pub struct JobView {
     pub cancel: CancellationToken,
     /// Loaded from history: nothing runs, nothing is saved again.
     pub from_history: bool,
+    /// Started by the schedule: never asks anything.
+    pub auto: bool,
+    /// Careful run: servers not started yet. They wait until one server succeeded, and
+    /// are skipped once one fails.
+    pub waiting: VecDeque<Uuid>,
+    pub finished_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,11 +160,17 @@ pub struct ServerRun {
     pub phase: RunPhase,
     pub lines: Vec<OutputLine>,
     pub dropped: usize,
+    /// A question to the user is open; the run is retried with the answer.
+    pub asking: bool,
     /// The same lines as selectable text for the terminal view.
     pub text: TerminalText,
 }
 
 impl ServerRun {
+    pub fn is_skipped(&self) -> bool {
+        matches!(self.phase, RunPhase::Done(RunStatus::Skipped, _))
+    }
+
     fn push(&mut self, line: OutputLine) {
         self.text.push(&line);
         self.lines.push(line);
@@ -165,6 +190,8 @@ pub enum RunPhase {
     Queued,
     Connecting,
     Running,
+    /// The command is done, waiting for the server to come back.
+    Restarting,
     Done(RunStatus, Duration),
 }
 
@@ -253,6 +280,7 @@ impl JobView {
                             text: TerminalText::from_lines(&s.output),
                             lines: s.output,
                             dropped: s.dropped,
+                            asking: false,
                         },
                     )
                 })
@@ -260,6 +288,9 @@ impl JobView {
             servers,
             cancel,
             from_history: true,
+            auto: false,
+            waiting: VecDeque::new(),
+            finished_at: Some(Utc::now()),
         }
     }
 
@@ -289,12 +320,16 @@ pub enum Dialog {
         servers: Vec<Uuid>,
         /// Selected servers the command does not apply to (tags).
         skipped: Vec<Uuid>,
+        /// One server first, stop if one fails.
+        careful: bool,
     },
     ConfirmCancel,
     HostKey {
         server: Uuid,
         fingerprint: String,
         key: String,
+        /// Runs to retry with the answer (several if `server` is their jump host).
+        runs: Vec<Uuid>,
     },
     Secret {
         server: Uuid,
@@ -302,6 +337,7 @@ pub enum Dialog {
         input: String,
         retry: bool,
         remember: bool,
+        runs: Vec<Uuid>,
     },
     ServerForm(Box<ServerForm>),
     CommandForm(Box<CommandForm>),
@@ -375,13 +411,21 @@ impl App {
         app.known_hosts = Some(KnownHosts::next_to(store.path()));
         app.store = Some(store.clone());
         match HistoryStore::default_location(store.path()) {
-            Ok(h) => app.history = Some(h),
+            Ok(h) => {
+                app.status_store = Some(StatusStore::next_to(&h));
+                app.history = Some(h);
+            }
             Err(e) => tracing::warn!(error = %e, "no history location"),
         }
         let load = Task::perform(
             async move { store.load().await.map_err(|e| e.to_string()) },
             Message::ConfigLoaded,
         );
+        let status = match app.status_store.clone() {
+            Some(s) => Task::perform(async move { s.load().await }, Message::StatusLoaded),
+            None => Task::none(),
+        };
+        let load = Task::batch([load, status]);
         let mode = iced::system::theme().map(Message::SystemTheme);
         #[cfg(feature = "screenshot")]
         if crate::dev::enabled() {
@@ -399,7 +443,29 @@ impl App {
     }
 
     pub fn command(&self, id: Uuid) -> Option<&CommandTemplate> {
-        self.config.commands.iter().find(|c| c.id == id)
+        builtin(id).or_else(|| self.config.commands.iter().find(|c| c.id == id))
+    }
+
+    /// Servers whose last check matches, in display order.
+    pub fn servers_where(&self, matches: impl Fn(&ServerStatus) -> bool) -> Vec<Uuid> {
+        self.config
+            .servers
+            .iter()
+            .map(|s| s.id)
+            .filter(|id| self.status.get(id).is_some_and(&matches))
+            .collect()
+    }
+
+    /// The current job, if it is an update check.
+    pub fn checking(&self) -> Option<&JobView> {
+        self.job
+            .as_ref()
+            .filter(|j| j.command == CHECK_ID && !j.from_history)
+    }
+
+    /// Whether the right panel shows the server status.
+    pub fn show_overview(&self) -> bool {
+        !self.config.servers.is_empty() && (self.job.is_none() || self.overview)
     }
 
     /// All tags used by any server, sorted.
@@ -459,6 +525,45 @@ impl App {
             Message::ConfigSaved(Err(e)) => {
                 self.error = Some(format!("Could not save config: {e}"))
             }
+            // A check may already have finished in the meantime.
+            Message::StatusLoaded(status) => {
+                for (id, s) in status {
+                    self.status.entry(id).or_insert(s);
+                }
+            }
+            Message::StatusSaved(Ok(())) => {}
+            Message::StatusSaved(Err(e)) => {
+                tracing::warn!(error = %e, "could not save server status");
+            }
+            Message::CheckServers => {
+                let servers: Vec<Uuid> = self
+                    .config
+                    .servers
+                    .iter()
+                    .map(|s| s.id)
+                    .filter(|id| self.selected.is_empty() || self.selected.contains(id))
+                    .collect();
+                if !self.is_busy() && !servers.is_empty() {
+                    return self.start_job(CHECK_ID, servers);
+                }
+            }
+            Message::SelectNeedingUpdates => {
+                self.selected = self
+                    .servers_where(ServerStatus::needs_updates)
+                    .into_iter()
+                    .collect();
+            }
+            Message::RestartNeeded => {
+                let servers = self.servers_where(ServerStatus::needs_restart);
+                if !self.is_busy() && !servers.is_empty() {
+                    return self.run_or_confirm(RESTART_ID, servers);
+                }
+            }
+            Message::ShowOverview(on) => {
+                self.overview = on;
+                self.terminal_menu = None;
+                return self.follow_output();
+            }
             Message::SelectTag(tag) => {
                 let ids: Vec<Uuid> = self
                     .config
@@ -497,6 +602,7 @@ impl App {
                 if evicted > 0 {
                     tracing::debug!(evicted, "closed idle connections");
                 }
+                return self.scheduled_check(Utc::now());
             }
             Message::HistorySaved(Err(e)) => {
                 tracing::warn!(error = %e, "could not save history");
@@ -525,6 +631,7 @@ impl App {
                     self.error = Some("Wait until the running command has finished.".into());
                 } else {
                     self.notice = None;
+                    self.overview = false;
                     self.job = Some(JobView::from_record(record));
                     return self.follow_output();
                 }
@@ -589,7 +696,7 @@ impl App {
                 );
             }
             Message::SshConfigLoaded(Ok(hosts)) => {
-                let rows = hosts.into_iter().map(|h| self.import_row(h)).collect();
+                let rows = hosts.iter().map(|h| self.import_row(h, &hosts)).collect();
                 self.dialog = Some(Dialog::Import(rows));
             }
             Message::SshConfigLoaded(Err(e)) => self.error = Some(format!("Import: {e}")),
@@ -694,25 +801,7 @@ impl App {
             }
             Message::ImportConfirm => {
                 if let Some(Dialog::Import(rows)) = self.dialog.take() {
-                    let user = default_user();
-                    for row in rows
-                        .into_iter()
-                        .filter(|r| r.selected && r.blocked.is_none())
-                    {
-                        let h = row.host;
-                        self.config.servers.push(Server {
-                            id: Uuid::new_v4(),
-                            name: h.alias,
-                            host: h.hostname,
-                            port: h.port.unwrap_or(22),
-                            user: h.user.unwrap_or_else(|| user.clone()),
-                            auth: match h.identity_file {
-                                Some(path) => AuthMethod::KeyFile { path },
-                                None => AuthMethod::Agent,
-                            },
-                            tags: vec![],
-                        });
-                    }
+                    self.import_hosts(rows);
                     if self.focused.is_none() {
                         self.focused = self.config.servers.first().map(|s| s.id);
                     }
@@ -839,14 +928,27 @@ impl App {
             Message::RunCommand(command) => return self.request_run(command),
             Message::ConfirmRun => {
                 if let Some(Dialog::Confirm {
-                    command, servers, ..
+                    command,
+                    servers,
+                    careful,
+                    ..
                 }) = self.dialog.take()
                 {
+                    if careful && servers.len() > 1 {
+                        return self.start_careful_job(command, servers);
+                    }
                     return self.start_job(command, servers);
+                }
+            }
+            Message::SetCareful(on) => {
+                self.careful = on;
+                if let Some(Dialog::Confirm { careful, .. }) = &mut self.dialog {
+                    *careful = on;
                 }
             }
             Message::ShowTab(tab) => {
                 self.terminal_menu = None;
+                self.overview = false;
                 if let Some(job) = &mut self.job {
                     job.tab = tab;
                 }
@@ -889,8 +991,10 @@ impl App {
                     job.cancel.cancel();
                 }
                 // Prompts for a cancelled job are pointless.
-                self.prompts.clear();
-                return self.next_prompt();
+                for prompt in std::mem::take(&mut self.prompts) {
+                    self.give_up(prompt);
+                }
+                return Task::batch([self.next_prompt(), self.advance()]);
             }
             Message::RerunFailed => {
                 if let Some(job) = &self.job
@@ -910,16 +1014,28 @@ impl App {
                 }
             }
             Message::AcceptHostKey => {
-                if let Some(Dialog::HostKey { server, key, .. }) = self.dialog.take() {
-                    let (Some(s), Some(kh)) = (self.server(server), &self.known_hosts) else {
-                        return self.next_prompt();
-                    };
-                    if let Err(e) = kh.trust(&s.host, s.port, &key) {
-                        self.error = Some(format!("Could not save host key: {e}"));
-                        return self.next_prompt();
+                let Some(dialog @ Dialog::HostKey { .. }) = self.dialog.take() else {
+                    return Task::none();
+                };
+                let Dialog::HostKey {
+                    server, key, runs, ..
+                } = &dialog
+                else {
+                    return Task::none();
+                };
+                let trusted = match (self.server(*server), &self.known_hosts) {
+                    (Some(s), Some(kh)) => {
+                        kh.trust(&s.host, s.port, key).map_err(|e| e.to_string())
                     }
-                    return Task::batch([self.retry(server), self.next_prompt()]);
+                    _ => Err("the server no longer exists".into()),
+                };
+                if let Err(e) = trusted {
+                    self.error = Some(format!("Could not save host key: {e}"));
+                    self.give_up(dialog);
+                    return Task::batch([self.next_prompt(), self.advance()]);
                 }
+                let runs = runs.clone();
+                return Task::batch([self.retry(runs), self.next_prompt()]);
             }
             Message::SecretChanged(value) => {
                 if let Some(Dialog::Secret { input, .. }) = &mut self.dialog {
@@ -937,20 +1053,21 @@ impl App {
                     kind,
                     input,
                     remember,
+                    runs,
                     ..
                 }) = self.dialog.take()
                 {
                     let store = self
                         .store_secrets(server, vec![(kind, input)], remember)
-                        .map(move |r| Message::SecretStored(server, r));
+                        .map(move |r| Message::SecretStored(runs.clone(), r));
                     return Task::batch([store, self.next_prompt()]);
                 }
             }
-            Message::SecretStored(server, result) => {
+            Message::SecretStored(runs, result) => {
                 if let Err(e) = result {
                     self.error = Some(format!("Could not save to the keyring: {e}"));
                 }
-                return self.retry(server);
+                return self.retry(runs);
             }
             Message::CloseDialog => {
                 // The installer may be waiting for a password: keep the dialog up.
@@ -965,8 +1082,10 @@ impl App {
                 if matches!(self.dialog, Some(Dialog::Settings(_))) {
                     return self.on_settings(SettingsMsg::Cancel);
                 }
-                self.dialog = None;
-                return self.next_prompt();
+                if let Some(dialog) = self.dialog.take() {
+                    self.give_up(dialog);
+                }
+                return Task::batch([self.next_prompt(), self.advance()]);
             }
             Message::Exec(event) => return self.on_exec(event),
         }
@@ -1038,12 +1157,14 @@ impl App {
         let servers: Vec<Uuid> = servers.iter().map(|s| s.id).collect();
         let skipped: Vec<Uuid> = skipped.iter().map(|s| s.id).collect();
 
-        // Broadcasts and dangerous commands always need a confirmation.
-        if command.confirm || servers.len() > 1 {
+        // Broadcasts and dangerous commands always need a confirmation; an update check
+        // changes nothing.
+        if command.confirm || (servers.len() > 1 && command_id != CHECK_ID) {
             self.dialog = Some(Dialog::Confirm {
                 command: command_id,
                 servers,
                 skipped,
+                careful: self.careful,
             });
             Task::none()
         } else {
@@ -1052,9 +1173,11 @@ impl App {
     }
 
     fn request(&self, job: JobId, server: Uuid, command: Uuid) -> Option<RunRequest> {
+        let server = self.server(server)?;
         Some(RunRequest {
             job,
-            server: self.server(server)?.clone(),
+            server: server.clone(),
+            jump_hosts: self.config.jump_hosts(server).ok()?,
             command: self.command(command)?.clone(),
             settings: self.config.settings.clone(),
             known_hosts: self.known_hosts.clone()?,
@@ -1097,19 +1220,141 @@ impl App {
         }
     }
 
+    /// Starts the first server; [`Self::advance`] starts the others once it succeeded.
+    fn start_careful_job(&mut self, command: Uuid, servers: Vec<Uuid>) -> Task<Message> {
+        let before = self.job.as_ref().map(|j| j.id);
+        let first = self.start_job(command, vec![servers[0]]);
+        if self.job.as_ref().map(|j| j.id) == before {
+            return first; // could not be started, the reason is shown
+        }
+        let labels: Vec<_> = servers[1..]
+            .iter()
+            .filter_map(|&id| self.server(id))
+            .map(|s| (s.id, (s.name.clone(), s.host.clone())))
+            .collect();
+        if let Some(job) = &mut self.job {
+            for (id, label) in labels {
+                job.servers.push(id);
+                job.runs.insert(id, ServerRun::default());
+                job.labels.insert(id, label);
+                job.waiting.push_back(id);
+            }
+            job.tab = Tab::Summary;
+        }
+        first
+    }
+
+    /// Careful runs: starts waiting servers if it's their turn, or skips them. Also saves
+    /// a job that is finished by that.
+    fn advance(&mut self) -> Task<Message> {
+        let max_parallel = self.config.settings.max_parallel.max(1);
+        let Some(job) = self.job.as_mut().filter(|j| !j.waiting.is_empty()) else {
+            return Task::none();
+        };
+        let ended = |r: &ServerRun, ok: bool| matches!(&r.phase, RunPhase::Done(st, _) if !r.asking && (*st == RunStatus::Success) == ok);
+        let give_up = if job.cancel.is_cancelled() {
+            Some(RunStatus::Cancelled)
+        } else if job.runs.values().any(|r| ended(r, false)) {
+            Some(RunStatus::Skipped)
+        } else {
+            None
+        };
+        if let Some(status) = give_up {
+            for id in std::mem::take(&mut job.waiting) {
+                if let Some(run) = job.runs.get_mut(&id) {
+                    run.phase = RunPhase::Done(status.clone(), Duration::ZERO);
+                }
+            }
+            return self.on_job_progress();
+        }
+        let limit = if job.runs.values().any(|r| ended(r, true)) {
+            max_parallel
+        } else {
+            1
+        };
+        let active = job
+            .runs
+            .iter()
+            .filter(|(id, r)| (!r.phase.is_done() || r.asking) && !job.waiting.contains(id))
+            .count();
+        let next: Vec<Uuid> = (active..limit)
+            .map_while(|_| job.waiting.pop_front())
+            .collect();
+        self.retry(next)
+    }
+
+    /// Saves the job and the server status once everything is done.
+    fn on_job_progress(&mut self) -> Task<Message> {
+        if let Some(job) = &mut self.job
+            && !job.is_active()
+            && job.finished_at.is_none()
+        {
+            job.finished_at = Some(Utc::now());
+            if job.auto
+                && let Some(text) =
+                    schedule::news(&self.config.servers, &self.status_before, &self.status)
+            {
+                schedule::notify(text);
+            }
+        }
+        Task::batch([self.save_history(), self.save_status()])
+    }
+
+    /// Checks all servers if the settings say so and nothing else is going on.
+    fn scheduled_check(&mut self, now: DateTime<Utc>) -> Task<Message> {
+        // Don't replace output the user may still be reading.
+        let in_use = self.job.as_ref().is_some_and(|j| {
+            j.is_active()
+                || (j.command != CHECK_ID
+                    && j.finished_at
+                        .is_some_and(|t| now - t < chrono::TimeDelta::minutes(10)))
+        });
+        let hours = self.config.settings.server_check_hours;
+        if in_use
+            || self.dialog.is_some()
+            || !schedule::due(
+                hours,
+                self.last_auto_check,
+                &self.config.servers,
+                &self.status,
+                now,
+            )
+        {
+            return Task::none();
+        }
+        self.last_auto_check = Some(now);
+        self.status_before = self.status.clone();
+        let task = self.start_job(CHECK_ID, self.config.servers.iter().map(|s| s.id).collect());
+        if let Some(job) = self.job.as_mut().filter(|j| j.is_active()) {
+            job.auto = true;
+        }
+        task
+    }
+
     fn start_job(&mut self, command: Uuid, servers: Vec<Uuid>) -> Task<Message> {
+        // Servers that can't even be tried (broken jump host setting).
+        let broken: Vec<(Uuid, String)> = servers
+            .iter()
+            .filter_map(|&id| self.server(id))
+            .filter_map(|s| Some((s.id, self.config.jump_hosts(s).err()?)))
+            .collect();
         let id = JobId::new_v4();
         let requests: Vec<RunRequest> = servers
             .iter()
             .filter_map(|&s| self.request(id, s, command))
             .collect();
         if requests.is_empty() {
+            self.error = broken
+                .into_iter()
+                .next()
+                .map(|(_, e)| format!("Can't connect: {e}."));
             return Task::none();
         }
         self.error = None;
         self.prompts.clear();
         self.notice = None;
         self.output_paused = false;
+        self.overview = command == CHECK_ID;
         self.terminal_viewport = None;
         let cancel = CancellationToken::new();
         let cmd = self.command(command).cloned();
@@ -1133,7 +1378,20 @@ impl App {
             servers,
             cancel: cancel.clone(),
             from_history: false,
+            auto: false,
+            waiting: VecDeque::new(),
+            finished_at: None,
         });
+        if let Some(job) = &mut self.job {
+            for (id, error) in broken {
+                if let Some(s) = self.config.servers.iter().find(|s| s.id == id) {
+                    job.labels.insert(id, (s.name.clone(), s.host.clone()));
+                }
+                if let Some(run) = job.runs.get_mut(&id) {
+                    run.phase = RunPhase::Done(RunStatus::Failed { error }, Duration::ZERO);
+                }
+            }
+        }
         let max_parallel = self.config.settings.max_parallel;
         Task::run(
             event_stream(move |tx| run_job(id, requests, max_parallel, tx, cancel)),
@@ -1141,25 +1399,52 @@ impl App {
         )
     }
 
-    /// Runs the current job's command again on one server (after a prompt was answered).
-    fn retry(&mut self, server: Uuid) -> Task<Message> {
-        let Some(job) = &self.job else {
-            return Task::none();
-        };
-        if job.cancel.is_cancelled() || job.from_history {
-            return Task::none();
-        }
-        let (id, command, cancel) = (job.id, job.command, job.cancel.clone());
-        let Some(req) = self.request(id, server, command) else {
-            return Task::none();
-        };
-        if let Some(run) = self.job.as_mut().and_then(|j| j.runs.get_mut(&server)) {
+    /// Runs the current job's command (again) on these servers.
+    fn retry(&mut self, servers: Vec<Uuid>) -> Task<Message> {
+        let mut tasks = vec![];
+        for server in servers {
+            let Some(job) = &self.job else { break };
+            let (id, command, cancel) = (job.id, job.command, job.cancel.clone());
+            let req = if cancel.is_cancelled() || job.from_history {
+                None
+            } else {
+                self.request(id, server, command)
+            };
+            let Some(run) = self.job.as_mut().and_then(|j| j.runs.get_mut(&server)) else {
+                continue;
+            };
+            let Some(req) = req else {
+                run.asking = false;
+                if !run.phase.is_done() {
+                    let error = "the server or command no longer exists".into();
+                    run.phase = RunPhase::Done(RunStatus::Failed { error }, Duration::ZERO);
+                }
+                tasks.push(self.advance());
+                continue;
+            };
             *run = ServerRun::default();
+            if let Some(job) = &mut self.job {
+                job.finished_at = None;
+            }
+            tasks.push(Task::run(
+                event_stream(move |tx| run_on_server(req, tx, cancel)),
+                Message::Exec,
+            ));
         }
-        Task::run(
-            event_stream(move |tx| run_on_server(req, tx, cancel)),
-            Message::Exec,
-        )
+        Task::batch(tasks)
+    }
+
+    /// The user closed a prompt: its runs stay as they are.
+    fn give_up(&mut self, prompt: Dialog) {
+        if let (Dialog::HostKey { runs, .. } | Dialog::Secret { runs, .. }, Some(job)) =
+            (prompt, &mut self.job)
+        {
+            for id in runs {
+                if let Some(run) = job.runs.get_mut(&id) {
+                    run.asking = false;
+                }
+            }
+        }
     }
 
     fn next_prompt(&mut self) -> Task<Message> {
@@ -1176,6 +1461,7 @@ impl App {
         let (event_job, server) = match &event {
             ExecEvent::Connecting { job, server }
             | ExecEvent::Started { job, server }
+            | ExecEvent::Restarting { job, server }
             | ExecEvent::Output { job, server, .. }
             | ExecEvent::Finished { job, server, .. } => (*job, *server),
             ExecEvent::JobDone { .. } => return Task::none(),
@@ -1183,12 +1469,17 @@ impl App {
         if event_job != job.id {
             return Task::none();
         }
+        let command = job.command;
         let Some(run) = job.runs.get_mut(&server) else {
             return Task::none();
         };
         match event {
             ExecEvent::Connecting { .. } => run.phase = RunPhase::Connecting,
-            ExecEvent::Started { .. } => run.phase = RunPhase::Running,
+            ExecEvent::Started { .. } => {
+                run.phase = RunPhase::Running;
+                self.mark_outdated(server, command);
+            }
+            ExecEvent::Restarting { .. } => run.phase = RunPhase::Restarting,
             ExecEvent::Output { line, .. } => {
                 run.push(line);
                 if job.tab == Tab::Server(server) && !self.output_paused {
@@ -1196,43 +1487,109 @@ impl App {
                 }
             }
             ExecEvent::Finished {
-                status, duration, ..
+                mut status,
+                duration,
+                ..
             } => {
+                if status == RunStatus::Success {
+                    if command == CHECK_ID {
+                        match ServerStatus::from_output(&run.lines, Utc::now()) {
+                            Some(s) => {
+                                self.status.insert(server, s);
+                            }
+                            None => {
+                                status = RunStatus::Failed {
+                                    error: "the check's output is incomplete".into(),
+                                }
+                            }
+                        }
+                    } else if command == RESTART_ID
+                        && let Some(s) = self.status.get_mut(&server)
+                    {
+                        s.restart = false;
+                    }
+                }
                 let prompt = self.prompt_for(server, &status);
                 if let Some(job) = &mut self.job
                     && let Some(run) = job.runs.get_mut(&server)
                 {
                     run.phase = RunPhase::Done(status, duration);
                 }
-                let save = self.save_history();
                 if let Some(p) = prompt {
-                    self.prompts.push_back(p);
-                    return Task::batch([save, self.next_prompt()]);
+                    self.ask(p);
                 }
-                return save;
+                return Task::batch([self.advance(), self.on_job_progress(), self.next_prompt()]);
             }
             ExecEvent::JobDone { .. } => {}
         }
         Task::none()
     }
 
+    /// Queues a prompt. If the same question is already open (servers behind the same jump
+    /// host), the answer will count for both.
+    fn ask(&mut self, prompt: Dialog) {
+        let (Dialog::HostKey { runs, .. } | Dialog::Secret { runs, .. }) = &prompt else {
+            return;
+        };
+        let new_runs = runs.clone();
+        if let Some(job) = &mut self.job {
+            for id in &new_runs {
+                if let Some(run) = job.runs.get_mut(id) {
+                    run.asking = true;
+                }
+            }
+        }
+        for open in self.dialog.iter_mut().chain(&mut self.prompts) {
+            match (open, &prompt) {
+                (
+                    Dialog::HostKey {
+                        server, key, runs, ..
+                    },
+                    Dialog::HostKey {
+                        server: s, key: k, ..
+                    },
+                ) if server == s && key == k => return runs.extend(new_runs),
+                (
+                    Dialog::Secret {
+                        server, kind, runs, ..
+                    },
+                    Dialog::Secret {
+                        server: s, kind: k, ..
+                    },
+                ) if server == s && kind == k => return runs.extend(new_runs),
+                _ => {}
+            }
+        }
+        self.prompts.push_back(prompt);
+    }
+
     /// The dialog a finished run needs before it can be retried, if any.
-    fn prompt_for(&mut self, server: Uuid, status: &RunStatus) -> Option<Dialog> {
-        if self.job.as_ref()?.cancel.is_cancelled() {
+    fn prompt_for(&self, run: Uuid, status: &RunStatus) -> Option<Dialog> {
+        let job = self.job.as_ref()?;
+        if job.cancel.is_cancelled() || job.auto {
             return None;
         }
+        // The question may be about the jump host instead of the server itself.
+        let (server, status) = match status {
+            RunStatus::JumpHost {
+                server, problem, ..
+            } => (*server, problem.as_ref()),
+            s => (run, s),
+        };
         let secret = |kind, retry| Dialog::Secret {
             server,
             kind,
             input: String::new(),
             retry,
             remember: false,
+            runs: vec![run],
         };
         match status {
             RunStatus::HostKeyUnknown { fingerprint, key } => Some(Dialog::HostKey {
                 server,
                 fingerprint: fingerprint.clone(),
                 key: key.clone(),
+                runs: vec![run],
             }),
             RunStatus::NeedsSecret { kind } => Some(secret(*kind, false)),
             RunStatus::SecretRejected { kind } => Some(secret(*kind, true)),
@@ -1283,6 +1640,7 @@ impl App {
             ServerFormMsg::Port(v) => form.port = v,
             ServerFormMsg::User(v) => form.user = v,
             ServerFormMsg::Auth(v) => form.auth = v,
+            ServerFormMsg::JumpHost(v) => form.jump_host = v,
             ServerFormMsg::KeyPath(v) => form.key_path = v,
             ServerFormMsg::Tags(v) => form.tags = v,
             ServerFormMsg::Secret(v) => form.secret = v,
@@ -1307,6 +1665,9 @@ impl App {
                     }
                     _ => self.secrets.clone(),
                 };
+                // `to_server` made sure that the jump hosts are fine.
+                let jump_hosts = self.config.jump_hosts(&server).unwrap_or_default();
+                let pool = self.pool.clone();
                 let (Some(known_hosts), settings) =
                     (self.known_hosts.clone(), self.config.settings.clone())
                 else {
@@ -1314,7 +1675,7 @@ impl App {
                 };
                 let id = server.id;
                 return Task::perform(
-                    test_connection(server, settings, known_hosts, secrets),
+                    test_connection(server, jump_hosts, settings, known_hosts, secrets, pool),
                     move |status| Message::ServerForm(ServerFormMsg::TestDone(id, status)),
                 );
             }
@@ -1353,7 +1714,14 @@ impl App {
                 let remember = form.remember;
                 let id = server.id;
                 match self.config.servers.iter_mut().find(|s| s.id == id) {
-                    Some(existing) => *existing = server,
+                    Some(existing) => {
+                        if (&existing.host, existing.port, existing.jump_host)
+                            != (&server.host, server.port, server.jump_host)
+                        {
+                            self.status.remove(&id); // another machine
+                        }
+                        *existing = server;
+                    }
                     None => self.config.servers.push(server),
                 }
                 if self.focused.is_none() {
@@ -1371,8 +1739,23 @@ impl App {
                     return Task::none();
                 }
                 let id = form.id;
+                let behind: Vec<&str> = self
+                    .config
+                    .servers
+                    .iter()
+                    .filter(|s| s.jump_host == Some(id))
+                    .map(|s| s.name.as_str())
+                    .collect();
+                if !behind.is_empty() {
+                    form.errors = vec![format!(
+                        "This is the jump host of {}. Change that first.",
+                        behind.join(", ")
+                    )];
+                    return Task::none();
+                }
                 self.config.servers.retain(|s| s.id != id);
                 self.selected.remove(&id);
+                self.status.remove(&id);
                 if self.focused == Some(id) {
                     self.focused = self.config.servers.first().map(|s| s.id);
                 }
@@ -1405,6 +1788,7 @@ impl App {
             CommandFormMsg::Script(action) => form.script.perform(action),
             CommandFormMsg::Sudo(v) => form.sudo = v,
             CommandFormMsg::Confirm(v) => form.confirm = v,
+            CommandFormMsg::WaitForRestart(v) => form.wait_for_restart = v,
             CommandFormMsg::Timeout(v) => form.timeout = v,
             CommandFormMsg::Tags(v) => form.only_tags = v,
             CommandFormMsg::Save => {
@@ -1449,6 +1833,8 @@ impl App {
             SettingsMsg::MaxParallel(v) => form.max_parallel = v,
             SettingsMsg::ConnectTimeout(v) => form.connect_timeout = v,
             SettingsMsg::CommandTimeout(v) => form.command_timeout = v,
+            SettingsMsg::RestartTimeout(v) => form.restart_timeout = v,
+            SettingsMsg::ServerCheck(v) => form.server_check_hours = v,
             SettingsMsg::CheckUpdates(on) => form.check_updates = on,
             SettingsMsg::Cancel => {
                 *look = form.original.clone();
@@ -1475,11 +1861,47 @@ impl App {
         self.config.appearance.scale.clamp(0.75, 1.5)
     }
 
+    /// After a command that may have changed the server, the last check is void.
+    /// (Restarting only changes whether a restart is needed.)
+    fn mark_outdated(&mut self, server: Uuid, command: Uuid) {
+        let as_root = self.command(command).is_some_and(|c| c.sudo)
+            || self.server(server).is_some_and(|s| s.user == "root");
+        if as_root
+            && command != CHECK_ID
+            && command != RESTART_ID
+            && let Some(s) = self.status.get_mut(&server)
+        {
+            s.outdated = true;
+        }
+    }
+
+    /// Saves the server status once the running job is done.
+    fn save_status(&self) -> Task<Message> {
+        let Some(store) = self.status_store.clone() else {
+            return Task::none();
+        };
+        if self.is_busy() {
+            return Task::none();
+        }
+        // Forget servers that have been deleted.
+        let status: StatusMap = self
+            .status
+            .iter()
+            .filter(|(id, _)| self.server(**id).is_some())
+            .map(|(id, s)| (*id, s.clone()))
+            .collect();
+        Task::perform(
+            async move { store.save(&status).await.map_err(|e| e.to_string()) },
+            Message::StatusSaved,
+        )
+    }
+
     fn save_history(&self) -> Task<Message> {
         let (Some(job), Some(history)) = (&self.job, self.history.clone()) else {
             return Task::none();
         };
-        if job.from_history || job.is_active() {
+        // Checks are routine and end up in the server status instead.
+        if job.from_history || job.is_active() || job.command == CHECK_ID {
             return Task::none();
         }
         let record = job.to_record();
@@ -1515,23 +1937,89 @@ impl App {
         })
     }
 
-    fn import_row(&self, host: SshHost) -> ImportRow {
+    /// The server that is this host of the ssh config, if it has been added.
+    fn server_for(&self, host: &SshHost) -> Option<&Server> {
         let user = host.user.clone().unwrap_or_else(default_user);
-        let port = host.port.unwrap_or(22);
-        let blocked = if self.config.servers.iter().any(|s| {
+        self.config.servers.iter().find(|s| {
             s.name.eq_ignore_ascii_case(&host.alias)
-                || (s.host == host.hostname && s.port == port && s.user == user)
-        }) {
+                || (s.host == host.hostname && s.port == host.port.unwrap_or(22) && s.user == user)
+        })
+    }
+
+    fn import_row(&self, host: &SshHost, all: &[SshHost]) -> ImportRow {
+        let blocked = if self.server_for(host).is_some() {
             Some("already added".to_string())
+        } else if host.proxy_command.is_some() {
+            Some("uses ProxyCommand (not supported)".to_string())
         } else {
             host.proxy_jump
                 .as_ref()
-                .map(|j| format!("needs jump host {j} (not supported yet)"))
+                .filter(|j| !all.iter().any(|h| h.alias == **j && h.alias != host.alias))
+                .map(|j| format!("jump host {j} has no Host entry"))
         };
         ImportRow {
             selected: blocked.is_none(),
             blocked,
-            host,
+            host: host.clone(),
+        }
+    }
+
+    /// Adds the ticked hosts, and the jump hosts they need.
+    fn import_hosts(&mut self, mut rows: Vec<ImportRow>) {
+        loop {
+            let needed: HashSet<String> = rows
+                .iter()
+                .filter(|r| r.selected && r.blocked.is_none())
+                .filter_map(|r| r.host.proxy_jump.clone())
+                .collect();
+            let missing = rows
+                .iter_mut()
+                .find(|r| !r.selected && r.blocked.is_none() && needed.contains(&r.host.alias));
+            match missing {
+                Some(row) => row.selected = true,
+                None => break,
+            }
+        }
+        let mut added = vec![];
+        for h in rows
+            .iter()
+            .filter(|r| r.selected && r.blocked.is_none())
+            .map(|r| &r.host)
+        {
+            let id = Uuid::new_v4();
+            self.config.servers.push(Server {
+                id,
+                name: h.alias.clone(),
+                host: h.hostname.clone(),
+                port: h.port.unwrap_or(22),
+                user: h.user.clone().unwrap_or_else(default_user),
+                auth: match &h.identity_file {
+                    Some(path) => AuthMethod::KeyFile { path: path.clone() },
+                    None => AuthMethod::Agent,
+                },
+                tags: vec![],
+                jump_host: None,
+            });
+            added.push((id, h.proxy_jump.clone()));
+        }
+        // Now that all are there, jump hosts can be looked up.
+        for (id, jump) in added {
+            let Some(alias) = jump else { continue };
+            let jump = rows
+                .iter()
+                .find(|r| r.host.alias == alias)
+                .and_then(|r| self.server_for(&r.host))
+                .map(|s| s.id);
+            match (jump, self.config.servers.iter_mut().find(|s| s.id == id)) {
+                (Some(jump), Some(server)) => server.jump_host = Some(jump),
+                _ => {
+                    // e.g. the jump host itself can't be imported (ProxyCommand).
+                    self.config.servers.retain(|s| s.id != id);
+                    self.error = Some(format!(
+                        "Not everything was imported: jump host {alias} is missing."
+                    ));
+                }
+            }
         }
     }
 
@@ -1551,6 +2039,7 @@ impl App {
             (Shortcut::NewServer, None) => self.update(Message::EditServer(None)),
             (Shortcut::NewCommand, None) => self.update(Message::EditCommand(None)),
             (Shortcut::History, None) => self.update(Message::ShowHistory),
+            (Shortcut::Check, None) => self.update(Message::CheckServers),
             (Shortcut::Copy, None) => self.update(Message::CopyOutput),
             (Shortcut::Export, None) => self.update(Message::ExportOutput),
             (Shortcut::Settings, None) => self.update(Message::OpenSettings),
@@ -1627,6 +2116,7 @@ pub enum Shortcut {
     NewServer,
     NewCommand,
     History,
+    Check,
     Copy,
     Export,
     Settings,
@@ -1647,6 +2137,7 @@ fn shortcut(event: iced::keyboard::Event) -> Option<Message> {
             ("n", false) => Shortcut::NewServer,
             ("n" | "N", true) => Shortcut::NewCommand,
             ("h", _) => Shortcut::History,
+            ("r", false) => Shortcut::Check,
             ("c" | "C", true) => Shortcut::Copy,
             ("e", _) => Shortcut::Export,
             (",", _) => Shortcut::Settings,
@@ -1689,6 +2180,7 @@ mod import_tests {
             confirm: false,
             timeout_secs: None,
             only_tags: vec![],
+            wait_for_restart: false,
         }
     }
 
@@ -1805,6 +2297,7 @@ mod pane_tests {
             confirm,
             timeout_secs: None,
             only_tags: vec![],
+            wait_for_restart: false,
         };
         let mut app = App::default();
         let mut job = finished_job();
@@ -1820,6 +2313,7 @@ mod pane_tests {
                 user: "u".into(),
                 auth: Default::default(),
                 tags: vec![],
+                jump_host: None,
             };
             let run = ServerRun {
                 phase: RunPhase::Done(RunStatus::ExitCode { code: 1 }, Duration::ZERO),
@@ -1841,6 +2335,226 @@ mod pane_tests {
         assert!(asks(&rerun(true, 1)), "confirm = true");
         assert!(asks(&rerun(false, 2)), "several servers");
         assert!(!asks(&rerun(false, 1)), "harmless, one server");
+    }
+
+    /// Two servers; the first one has just been checked: 12 updates, restart needed.
+    fn checked() -> (App, Uuid, Uuid) {
+        let mut app = rerun(false, 2);
+        let ids: Vec<Uuid> = app.config.servers.iter().map(|s| s.id).collect();
+        app.dialog = None;
+        app.job = None;
+        app.known_hosts = Some(KnownHosts {
+            openssh: None,
+            own: "unused".into(),
+        });
+        let _ = app.start_job(CHECK_ID, vec![ids[0]]);
+        assert!(app.show_overview());
+        finish(
+            &mut app,
+            ids[0],
+            &[
+                "patchbay:os=Debian",
+                "patchbay:updates=12",
+                "patchbay:security=3",
+                "patchbay:reboot=yes",
+            ],
+        );
+        (app, ids[0], ids[1])
+    }
+
+    /// Lets the current job succeed on `server` with this output.
+    fn finish(app: &mut App, server: Uuid, output: &[&str]) {
+        let job = app.job.as_ref().unwrap().id;
+        let _ = app.update(Message::Exec(ExecEvent::Started { job, server }));
+        for l in output {
+            let line = OutputLine::Stdout(l.to_string());
+            let _ = app.update(Message::Exec(ExecEvent::Output { job, server, line }));
+        }
+        let _ = app.update(Message::Exec(ExecEvent::Finished {
+            job,
+            server,
+            status: RunStatus::Success,
+            duration: Duration::ZERO,
+        }));
+    }
+
+    #[test]
+    fn check_result_leads_to_selection_and_restart() {
+        let (mut app, first, _) = checked();
+        let _ = app.update(Message::SelectNeedingUpdates);
+        assert_eq!(app.selected, HashSet::from([first]));
+        let _ = app.update(Message::RestartNeeded);
+        assert!(
+            matches!(&app.dialog, Some(Dialog::Confirm { command, servers, .. })
+                if *command == RESTART_ID && *servers == [first]),
+            "restarting asks first"
+        );
+        let _ = app.update(Message::ConfirmRun);
+        finish(&mut app, first, &[]);
+        let s = &app.status[&first];
+        assert!(!s.needs_restart() && s.needs_updates());
+    }
+
+    #[test]
+    fn root_commands_void_the_check() {
+        let (mut app, first, _) = checked();
+        let command = app.config.commands[0].id;
+        let _ = app.start_job(command, vec![first]);
+        finish(&mut app, first, &[]);
+        assert!(app.status[&first].needs_updates(), "no sudo: still valid");
+        app.config.commands[0].sudo = true;
+        let _ = app.start_job(command, vec![first]);
+        finish(&mut app, first, &[]);
+        assert!(!app.status[&first].needs_updates());
+        assert!(!app.show_overview(), "its output is shown");
+    }
+
+    #[test]
+    fn incomplete_check_is_a_failure() {
+        let (mut app, _, second) = checked();
+        let _ = app.start_job(CHECK_ID, vec![second]);
+        finish(&mut app, second, &["patchbay:os=Debian"]);
+        assert!(!app.status.contains_key(&second));
+        assert_eq!(app.job.as_ref().unwrap().unsuccessful(), [second]);
+    }
+
+    /// Four servers, a careful run has been confirmed.
+    fn careful() -> (App, Vec<Uuid>) {
+        let mut app = rerun(false, 4);
+        app.known_hosts = Some(KnownHosts {
+            openssh: None,
+            own: "unused".into(),
+        });
+        app.config.settings.max_parallel = 2;
+        let _ = app.update(Message::SetCareful(true));
+        let _ = app.update(Message::ConfirmRun);
+        let ids = app.job.as_ref().unwrap().servers.clone();
+        assert_eq!(ids.len(), 4);
+        (app, ids)
+    }
+
+    fn finish_with(app: &mut App, server: Uuid, status: RunStatus) {
+        let job = app.job.as_ref().unwrap().id;
+        let _ = app.update(Message::Exec(ExecEvent::Finished {
+            job,
+            server,
+            status,
+            duration: Duration::ZERO,
+        }));
+    }
+
+    fn waiting(app: &App) -> usize {
+        app.job.as_ref().unwrap().waiting.len()
+    }
+
+    #[test]
+    fn careful_run_starts_the_rest_after_the_first_success() {
+        let (mut app, ids) = careful();
+        assert_eq!(waiting(&app), 3, "only the first one runs");
+        finish_with(&mut app, ids[0], RunStatus::Success);
+        assert_eq!(waiting(&app), 1, "max_parallel = 2");
+        finish_with(&mut app, ids[1], RunStatus::ExitCode { code: 1 });
+        let job = app.job.as_ref().unwrap();
+        assert!(job.runs[&ids[3]].is_skipped(), "a failure stops the rest");
+        assert!(job.is_active(), "the one already running goes on");
+        finish_with(&mut app, ids[2], RunStatus::Success);
+        let job = app.job.as_ref().unwrap();
+        assert!(!job.is_active());
+        assert_eq!(job.unsuccessful(), [ids[1], ids[3]]);
+    }
+
+    #[test]
+    fn careful_run_waits_for_answers() {
+        let kind = SecretKind::SudoPassword;
+        let (mut app, ids) = careful();
+        finish_with(&mut app, ids[0], RunStatus::NeedsSecret { kind });
+        assert!(matches!(app.dialog, Some(Dialog::Secret { .. })));
+        assert_eq!(waiting(&app), 3, "neither started nor skipped yet");
+        let _ = app.update(Message::SubmitSecret);
+        let _ = app.update(Message::SecretStored(vec![ids[0]], Ok(())));
+        assert_eq!(waiting(&app), 3);
+        finish_with(&mut app, ids[0], RunStatus::NeedsSecret { kind });
+        let _ = app.update(Message::CloseDialog);
+        assert!(!app.is_busy(), "no answer: the others are skipped");
+        assert!(app.job.as_ref().unwrap().runs[&ids[3]].is_skipped());
+    }
+
+    #[test]
+    fn cancelling_a_careful_run_ends_the_waiting_servers() {
+        let (mut app, ids) = careful();
+        let _ = app.update(Message::ConfirmCancel);
+        assert_eq!(waiting(&app), 0);
+        finish_with(&mut app, ids[0], RunStatus::Cancelled);
+        assert!(!app.is_busy());
+    }
+
+    #[test]
+    fn one_question_for_all_servers_behind_a_jump_host() {
+        let mut app = rerun(false, 3);
+        app.dialog = None;
+        app.known_hosts = Some(KnownHosts {
+            openssh: None,
+            own: "unused".into(),
+        });
+        let ids: Vec<Uuid> = app.config.servers.iter().map(|s| s.id).collect();
+        let _ = app.start_job(app.config.commands[0].id, ids[1..].to_vec());
+        for &id in &ids[1..] {
+            let problem = Box::new(RunStatus::NeedsSecret {
+                kind: SecretKind::KeyPassphrase,
+            });
+            let name = "s0".into();
+            let server = ids[0];
+            finish_with(
+                &mut app,
+                id,
+                RunStatus::JumpHost {
+                    server,
+                    name,
+                    problem,
+                },
+            );
+        }
+        assert!(app.prompts.is_empty());
+        assert!(
+            matches!(&app.dialog, Some(Dialog::Secret { server, runs, .. })
+                if *server == ids[0] && *runs == ids[1..])
+        );
+    }
+
+    #[test]
+    fn scheduled_check_never_asks_and_respects_running_jobs() {
+        let (mut app, first, _) = checked();
+        app.config.settings.server_check_hours = 24;
+        let running = app.config.commands[0].id;
+        let _ = app.start_job(running, vec![first]);
+        let _ = app.scheduled_check(Utc::now());
+        assert!(app.last_auto_check.is_none(), "a command is running");
+        finish(&mut app, first, &[]);
+        let _ = app.scheduled_check(Utc::now());
+        assert!(app.last_auto_check.is_none(), "its output is still new");
+        let _ = app.scheduled_check(Utc::now() + chrono::TimeDelta::minutes(11));
+        assert!(app.checking().is_some_and(|j| j.auto));
+        let kind = SecretKind::SudoPassword;
+        finish_with(&mut app, first, RunStatus::NeedsSecret { kind });
+        assert!(app.dialog.is_none() && app.prompts.is_empty());
+    }
+
+    #[test]
+    fn import_links_jump_hosts() {
+        let hosts = ssh_config::parse(
+            "Host bastion\n HostName b.example\nHost app\n HostName 10.0.0.1\n ProxyJump bastion\n\
+             Host odd\n ProxyJump me@elsewhere:22\n",
+        );
+        let mut app = App::default();
+        let _ = app.update(Message::SshConfigLoaded(Ok(hosts)));
+        let _ = app.update(Message::ImportToggle(0, false)); // needed by app: added anyway
+        let _ = app.update(Message::ImportConfirm);
+        let names: Vec<_> = app.config.servers.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["bastion", "app"]);
+        assert_eq!(
+            app.config.servers[1].jump_host,
+            Some(app.config.servers[0].id)
+        );
     }
 
     #[test]

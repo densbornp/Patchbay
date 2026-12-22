@@ -7,6 +7,7 @@ mod dev;
 mod forms;
 mod icons;
 mod message;
+mod schedule;
 mod style;
 mod terminal;
 mod theme;

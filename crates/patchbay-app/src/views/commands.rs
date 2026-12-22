@@ -173,6 +173,11 @@ fn command_card<'a>(
             t.palette().danger
         }));
     }
+    if c.wait_for_restart {
+        badges = badges.push(ui::badge(Some(Icon::Rerun), "restart", |t: &Theme| {
+            t.palette().primary
+        }));
+    }
     for tag in &c.only_tags {
         badges = badges.push(ui::badge(Some(Icon::Tag), tag.as_str(), style::muted));
     }
@@ -193,7 +198,7 @@ fn command_card<'a>(
     if !c.description.is_empty() {
         body = body.push(ui::muted(&c.description).size(13));
     }
-    if c.sudo || c.confirm || !c.only_tags.is_empty() || partial {
+    if c.sudo || c.confirm || c.wait_for_restart || !c.only_tags.is_empty() || partial {
         body = body.push(badges.wrap().vertical_spacing(6));
     }
     body = body.push(

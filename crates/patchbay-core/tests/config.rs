@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use patchbay_core::config::{AuthMethod, ConfigStore};
+use patchbay_core::config::{AuthMethod, Config, ConfigStore};
 
 const EXAMPLE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -89,7 +89,7 @@ async fn first_start_has_the_example_commands() {
                 "Update Debian based servers",
                 "export DEBIAN_FRONTEND=noninteractive && apt-get update && \
              apt-get -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
-             upgrade -y && apt-get autoremove -y",
+             upgrade -y --with-new-pkgs && apt-get autoremove -y",
                 true,
                 vec!["debian".to_string()]
             ),
@@ -110,4 +110,28 @@ async fn first_start_has_the_example_commands() {
     store.save(&emptied).await.unwrap();
     assert!(store.load().await.unwrap().commands.is_empty());
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn jump_hosts_are_resolved_outermost_first() {
+    let mut config: Config = toml::from_str(
+        "[[server]]\nname = \"a\"\nhost = \"a\"\nuser = \"u\"\n\
+         [[server]]\nname = \"b\"\nhost = \"b\"\nuser = \"u\"\n\
+         [[server]]\nname = \"c\"\nhost = \"c\"\nuser = \"u\"\n",
+    )
+    .unwrap();
+    let id = |c: &Config, i: usize| Some(c.servers[i].id);
+    config.servers[2].jump_host = id(&config, 1);
+    config.servers[1].jump_host = id(&config, 0);
+    let names = |c: &Config, i: usize| -> Result<Vec<String>, String> {
+        let chain = c.jump_hosts(&c.servers[i])?;
+        Ok(chain.into_iter().map(|s| s.name).collect())
+    };
+    assert_eq!(names(&config, 2).unwrap(), ["a", "b"]);
+    assert!(names(&config, 0).unwrap().is_empty());
+
+    config.servers[0].jump_host = id(&config, 2);
+    assert!(names(&config, 2).unwrap_err().contains("loop"));
+    config.servers.remove(0);
+    assert!(names(&config, 1).unwrap_err().contains("no longer exists"));
 }
