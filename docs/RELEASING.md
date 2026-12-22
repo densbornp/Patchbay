@@ -7,13 +7,14 @@
 2. Rename `## Unreleased` in `CHANGELOG.md` to the version (`## 0.3.0 - 2026-12-20`). It becomes
    the release text on GitHub and is what users see in the app's update dialog
    (`scripts/changelog.sh 0.2.0` prints it). The workflow fails without it.
-3. Commit and push, then test that commit on all three systems. Pushes and pull requests
-   are tested on Linux only, to save Actions minutes:
+3. Merge this with a pull request (`main` takes no direct pushes), then test `main` on all
+   three systems. Pull requests are tested on Linux only:
    ```bash
-   gh workflow run ci.yml --ref main   # or the release branch
+   gh workflow run ci.yml --ref main
    ```
-4. When that passes, tag and push:
+4. When that passes, tag the merged commit and push the tag (only admins can):
    ```bash
+   git switch main && git pull
    git tag v0.2.0
    git push origin v0.2.0
    ```
