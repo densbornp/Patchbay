@@ -7,7 +7,9 @@
 //!   `SHA256SUMS.txt`. A release without that file is refused.
 //! * [`install`] installs it (and starts the new version); the caller then exits.
 //!
-//! The repository may be private: [`Source::token`] is then a read-only token.
+//! The repository may be private: [`Source::token`] is then a read-only token. GitHub
+//! rejects an expired token even for a public repository, so a refused request is
+//! repeated without it.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -69,15 +71,38 @@ impl Source {
     /// GET with the API headers. reqwest drops `Authorization` when a redirect goes to
     /// another host (asset downloads redirect to a storage host), so the token stays
     /// with GitHub.
-    fn get(&self, client: &reqwest::Client, url: &str, accept: &str) -> reqwest::RequestBuilder {
-        let mut r = client
-            .get(url)
-            .header("Accept", accept)
-            .header("X-GitHub-Api-Version", "2022-11-28");
-        if let Some(token) = &self.token {
-            r = r.bearer_auth(token);
+    ///
+    /// If GitHub refuses the token, asks again without it. When that doesn't help
+    /// either, returns the first answer: it says what is wrong with the token.
+    async fn get(
+        &self,
+        client: &reqwest::Client,
+        url: &str,
+        accept: &str,
+    ) -> reqwest::Result<reqwest::Response> {
+        let request = || {
+            client
+                .get(url)
+                .header("Accept", accept)
+                .header("X-GitHub-Api-Version", "2022-11-28")
+        };
+        let Some(token) = &self.token else {
+            return request().send().await;
+        };
+        let resp = request().bearer_auth(token).send().await?;
+        if !matches!(resp.status().as_u16(), 401 | 403 | 404 | 429) {
+            return Ok(resp);
         }
-        r
+        match request().send().await {
+            Ok(anonymous) if anonymous.status().is_success() => {
+                tracing::info!(
+                    "GitHub refused the update token ({}), continuing without it",
+                    resp.status()
+                );
+                Ok(anonymous)
+            }
+            _ => Ok(resp),
+        }
     }
 }
 
@@ -146,7 +171,6 @@ pub async fn check(
     let url = format!("{}/repos/{}/releases?per_page=30", source.api, source.repo);
     let resp = source
         .get(&client, &url, "application/vnd.github+json")
-        .send()
         .await
         .context("could not reach GitHub")?;
     let status = resp.status();
@@ -488,7 +512,6 @@ async fn fetch(
 ) -> Result<reqwest::Response> {
     let resp = source
         .get(client, &asset.url, "application/octet-stream")
-        .send()
         .await
         .with_context(|| format!("could not download {}", asset.name))?;
     let status = resp.status();
@@ -853,6 +876,116 @@ mod tests {
     fn token_is_not_debug_printed() {
         let s = Source::github(Some("github_pat_secret".into()));
         assert!(!format!("{s:?}").contains("secret"));
+    }
+
+    /// A stand-in for GitHub with one release. Requests with a token get
+    /// `with_token`, the others `without_token`; 200 serves the content. Returns the
+    /// address and, per request, whether it had a token.
+    async fn fake_github(
+        with_token: u16,
+        without_token: u16,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<bool>>>) {
+        use tokio::io::AsyncReadExt;
+        const PACKAGE: &str = "the package";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let (base, log) = (api.clone(), seen.clone());
+        tokio::spawn(async move {
+            loop {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                let mut request = vec![];
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(conn.read_u8().await.unwrap());
+                }
+                let request = String::from_utf8(request).unwrap().to_lowercase();
+                let has_token = request.contains("authorization: bearer");
+                log.lock().unwrap().push(has_token);
+                let status = if has_token { with_token } else { without_token };
+                let body = if status != 200 {
+                    "{}".to_string()
+                } else if request.starts_with("get /repos/") {
+                    let suffix = Install::Rpm.asset_suffix().unwrap();
+                    format!(
+                        r#"[{{"tag_name":"v9.0.0","html_url":"{base}/page","assets":[
+                        {{"name":"patchbay{suffix}","url":"{base}/package","size":11}},
+                        {{"name":"{CHECKSUMS}","url":"{base}/sums","size":1}}]}}]"#
+                    )
+                } else if request.starts_with("get /sums") {
+                    let suffix = Install::Rpm.asset_suffix().unwrap();
+                    format!("{}  patchbay{suffix}\n", hex(&Sha256::digest(PACKAGE)))
+                } else {
+                    PACKAGE.to_string()
+                };
+                let answer = format!(
+                    "HTTP/1.1 {status} x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                conn.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        (api, seen)
+    }
+
+    fn source_with_token(api: String) -> Source {
+        Source {
+            api,
+            ..Source::github(Some("expired".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_token_is_dropped_for_check_and_download() {
+        for refused in [401, 403, 404, 429] {
+            let (api, seen) = fake_github(refused, 200).await;
+            let source = source_with_token(api);
+            let u = check(&source, &v("1.0.0"), &Install::Rpm)
+                .await
+                .unwrap()
+                .expect("an update");
+            assert_eq!(u.version, v("9.0.0"));
+            assert_eq!(*seen.lock().unwrap(), [true, false], "{refused}");
+
+            let dir = scratch_dir();
+            let (tx, _rx) = mpsc::channel(8);
+            let file = download(&source, &u, &dir, tx).await.unwrap();
+            assert_eq!(std::fs::read_to_string(file).unwrap(), "the package");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_token_is_used_and_not_repeated() {
+        // Like a private repository: nothing to see without the token.
+        let (api, seen) = fake_github(200, 404).await;
+        let u = check(&source_with_token(api), &v("1.0.0"), &Install::Rpm).await;
+        assert!(u.unwrap().is_some());
+        assert_eq!(*seen.lock().unwrap(), [true]);
+    }
+
+    #[tokio::test]
+    async fn refused_token_is_reported_if_going_without_fails_too() {
+        let (api, seen) = fake_github(401, 404).await;
+        let err = check(&source_with_token(api), &v("1.0.0"), &Install::Rpm)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("rejected the update token"), "{err}");
+        assert_eq!(*seen.lock().unwrap(), [true, false]);
+    }
+
+    /// The real GitHub refuses a made-up token even for our public repository:
+    /// `cargo test -p patchbay-core --lib -- --ignored live_`
+    #[tokio::test]
+    #[ignore]
+    async fn live_check_with_an_invalid_token() {
+        let source = Source::github(Some("github_pat_invalid".into()));
+        let client = source.client(None).unwrap();
+        let url = format!("{}/repos/{REPO}/releases", source.api);
+        let refused = client.get(url).bearer_auth("github_pat_invalid").send();
+        assert_eq!(refused.await.unwrap().status(), 401);
+        let u = check(&source, &v("0.0.1"), &Install::Deb).await.unwrap();
+        assert!(u.expect("Patchbay has releases").checksums.is_some());
     }
 
     /// Talks to the real GitHub API with a public repository (no token needed):
