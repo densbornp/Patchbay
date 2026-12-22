@@ -30,6 +30,11 @@ versions like `0.3.0-rc.1`) are never offered.
 
 ## Update token (private repository)
 
+The repository is public now, so new builds don't need a token. **Don't delete the old
+one**: versions 0.2.0 to 1.2.0 always send it, GitHub refuses an invalid token even for a
+public repository, and those versions then find no updates. Later versions ask again
+without the token.
+
 While the repository is private, the app needs a token to read its releases. The
 release workflow embeds it at build time from the repository secret
 `PATCHBAY_UPDATE_TOKEN`; without the secret the packages build fine but can't check for
@@ -41,8 +46,8 @@ updates (the workflow warns).
    - Permissions → Repository permissions → **Contents: Read-only** (Metadata:
      Read-only is added automatically). Nothing else.
    - Expiration: as long as you're comfortable with. **When it expires, installed
-     copies can no longer check for updates**; ship a release with a new token before
-     that date.
+     copies can no longer check for updates** while the repository is private; ship a
+     release with a new token before that date.
 2. Repository → Settings → Secrets and variables → Actions → New repository secret:
    name `PATCHBAY_UPDATE_TOKEN`, value the token.
 
@@ -50,7 +55,6 @@ The token is XOR-masked in the binary, which only keeps it out of `strings` outp
 **anyone who has a Patchbay binary can extract it and read the repository** (code and
 releases). That's why it must stay read-only and limited to this one repository. To
 revoke access, delete the token on GitHub; old builds then stop finding updates.
-When the repository becomes public, the app works without a token.
 
 To test the update check locally, run a build with an older version and the token at
 run time: `PATCHBAY_UPDATE_TOKEN=github_pat_… cargo run -p patchbay`.
