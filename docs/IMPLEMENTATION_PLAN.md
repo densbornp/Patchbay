@@ -69,7 +69,7 @@ Patchbay/
 ├── examples/patchbay.example.toml
 ├── docs/IMPLEMENTATION_PLAN.md
 └── .github/workflows/
-    ├── ci.yml                    # fmt, clippy, test on Linux/Windows/macOS
+    ├── ci.yml                    # fmt, clippy, test on Linux; all three OSes on demand
     └── release.yml               # packages + draft GitHub release on tag
 ```
 
@@ -103,7 +103,7 @@ and leaves the door open for a `patchbay` CLI later.
 ### Phase 1 – Skeleton ✅
 - Cargo workspace, core/app split, config model + TOML store with tests.
 - iced window with the three panes, loading servers/commands from config.
-- CI on all three OSes.
+- CI on Linux for every change, on all three OSes before a release.
 
 ### Phase 2 – SSH to a single server ✅
 - `Session::connect`: TCP connect with timeout → host-key check → authenticate.

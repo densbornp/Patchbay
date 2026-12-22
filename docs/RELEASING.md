@@ -7,12 +7,17 @@
 2. Rename `## Unreleased` in `CHANGELOG.md` to the version (`## 0.3.0 - 2026-12-20`). It becomes
    the release text on GitHub and is what users see in the app's update dialog
    (`scripts/changelog.sh 0.2.0` prints it). The workflow fails without it.
-3. Commit, then tag and push:
+3. Commit and push, then test that commit on all three systems. Pushes and pull requests
+   are tested on Linux only, to save Actions minutes:
+   ```bash
+   gh workflow run ci.yml --ref main   # or the release branch
+   ```
+4. When that passes, tag and push:
    ```bash
    git tag v0.2.0
-   git push origin main v0.2.0
+   git push origin v0.2.0
    ```
-4. The **Release** workflow (`.github/workflows/release.yml`) checks that the tag matches
+5. The **Release** workflow (`.github/workflows/release.yml`) checks that the tag matches
    the version, builds everything below on GitHub's runners and creates a **draft**
    release with the files and `SHA256SUMS.txt`. Review it on GitHub and publish it.
 

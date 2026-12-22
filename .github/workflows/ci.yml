@@ -1,15 +1,27 @@
 name: CI
+
+# Windows and macOS minutes cost much more than Linux ones in a private repository, so
+# pushes and pull requests are tested on Linux only. "Run workflow" tests all three
+# systems: do that before every release (see docs/RELEASING.md).
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+# A newer commit makes the older run pointless.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
+    # The pull request already tested what its merge commit contains.
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Merge pull request ')
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest", "windows-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
