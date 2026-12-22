@@ -20,6 +20,11 @@ pub enum ExecEvent {
         job: JobId,
         server: Uuid,
     },
+    /// The command is done; waiting until the server has restarted.
+    Restarting {
+        job: JobId,
+        server: Uuid,
+    },
     Output {
         job: JobId,
         server: Uuid,
@@ -52,6 +57,8 @@ pub enum RunStatus {
         error: String,
     },
     Cancelled,
+    /// Not started, because the command failed on another server before.
+    Skipped,
     TimedOut,
     /// The user must accept the server's host key, then the run can be retried.
     HostKeyUnknown {
@@ -70,4 +77,20 @@ pub enum RunStatus {
     SecretRejected {
         kind: SecretKind,
     },
+    /// The jump host could not be used, for the reason in `problem`.
+    JumpHost {
+        server: Uuid,
+        name: String,
+        problem: Box<RunStatus>,
+    },
+}
+
+impl RunStatus {
+    /// What went wrong, no matter if on the server itself or its jump host.
+    pub fn problem(&self) -> &RunStatus {
+        match self {
+            RunStatus::JumpHost { problem, .. } => problem.problem(),
+            other => other,
+        }
+    }
 }

@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use patchbay_core::config::ssh_config::SshHost;
 use patchbay_core::history::{JobRecord, JobSummary};
+use patchbay_core::status::StatusMap;
 use patchbay_core::update::{Progress, Update};
 
 use crate::app::{Shortcut, Tab};
@@ -28,6 +29,17 @@ pub enum Message {
     /// Run a predefined command on the current targets.
     RunCommand(Uuid),
     Exec(ExecEvent),
+
+    // Server status
+    StatusLoaded(StatusMap),
+    StatusSaved(Result<(), String>),
+    /// Check the selected servers (or all) for updates.
+    CheckServers,
+    SelectNeedingUpdates,
+    /// Restart the servers that need it (asks first).
+    RestartNeeded,
+    /// Right panel: server status (`true`) or the job's output.
+    ShowOverview(bool),
 
     // Job controls
     ShowTab(Tab),
@@ -52,12 +64,14 @@ pub enum Message {
 
     // Dialogs
     ConfirmRun,
+    /// Confirm dialog: one server first, stop if one fails.
+    SetCareful(bool),
     AcceptHostKey,
     SecretChanged(String),
     SecretRemember(bool),
     SubmitSecret,
     /// A secret was stored (memory + keyring); retry the server's run.
-    SecretStored(Uuid, Result<(), String>),
+    SecretStored(Vec<Uuid>, Result<(), String>),
     CloseDialog,
 
     // Editors
@@ -132,7 +146,9 @@ pub enum SettingsMsg {
     MaxParallel(String),
     ConnectTimeout(String),
     CommandTimeout(String),
+    RestartTimeout(String),
     CheckUpdates(bool),
+    ServerCheck(u64),
     Save,
     Cancel,
 }
@@ -144,6 +160,7 @@ pub enum ServerFormMsg {
     Port(String),
     User(String),
     Auth(AuthKind),
+    JumpHost(Option<Uuid>),
     KeyPath(String),
     Tags(String),
     Secret(String),
@@ -163,6 +180,7 @@ pub enum CommandFormMsg {
     Script(text_editor::Action),
     Sudo(bool),
     Confirm(bool),
+    WaitForRestart(bool),
     Timeout(String),
     Tags(String),
     Save,

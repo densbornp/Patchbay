@@ -116,6 +116,10 @@ pub fn describe(status: &RunStatus) -> String {
         RunStatus::ExitCode { code } => format!("failed (exit {code})"),
         RunStatus::Failed { error } | RunStatus::AuthFailed { error } => format!("error: {error}"),
         RunStatus::Cancelled => "cancelled".into(),
+        RunStatus::Skipped => "skipped".into(),
+        RunStatus::JumpHost { name, problem, .. } => {
+            format!("jump host {name}: {}", describe(problem))
+        }
         RunStatus::TimedOut => "timed out".into(),
         RunStatus::HostKeyUnknown { .. } => "host key not trusted".into(),
         RunStatus::HostKeyChanged { fingerprint } => format!("HOST KEY CHANGED ({fingerprint})"),
@@ -233,7 +237,7 @@ fn make_private(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Writes a new file that only the user can read.
-async fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) async fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
     // A leftover from a crash would keep its old permissions.
     let _ = tokio::fs::remove_file(path).await;

@@ -6,7 +6,7 @@
 //! ```
 //! Scenes: `main` (default), `run`, `terminal`, `follow`, `paused`, `other`, `confirm`, `settings`, `server`, `command`, `history`,
 //! `update` (dialog), `badge` (dialog closed), `downloading`, `update-settings`,
-//! `changelog`, `changelog-update` (with a newer version found), `import-commands`, `menu` (terminal right-click menu).
+//! `changelog`, `changelog-update` (with a newer version found), `import-commands`, `overview`, `check`, `menu` (terminal right-click menu).
 
 use std::time::Duration;
 
@@ -125,6 +125,29 @@ pub fn scene(app: &mut App) -> Task<Message> {
             let t = first_cmd.map_or(Task::none(), |c| app.update(Message::RunCommand(c)));
             Task::batch([t, wait(800)])
         }
+        "overview" => {
+            // Made-up results, one server of each kind.
+            let ids: Vec<_> = app.config.servers.iter().map(|s| s.id).collect();
+            let results = [
+                (12, 3, true, false),
+                (0, 0, false, false),
+                (1, 0, false, true),
+                (0, 0, true, false),
+            ];
+            for (id, (updates, security, restart, outdated)) in ids.into_iter().zip(results) {
+                let status = patchbay_core::status::ServerStatus {
+                    checked_at: chrono::Utc::now(),
+                    os: "Debian GNU/Linux 12 (bookworm)".into(),
+                    updates,
+                    security,
+                    restart,
+                    outdated,
+                };
+                app.status.insert(id, status);
+            }
+            wait(800)
+        }
+        "check" => Task::batch([app.update(Message::CheckServers), wait(2500)]),
         "settings" => Task::batch([app.update(Message::OpenSettings), wait(800)]),
         "server" => {
             let id = app.config.servers.first().map(|s| s.id);

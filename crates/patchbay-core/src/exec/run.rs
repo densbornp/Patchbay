@@ -4,7 +4,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::command::{CANCEL_LINE, Plan, SUDO_NOPASSWD_CHECK, SUDO_PASSWORD_CHECK, plan};
+use super::command::{
+    CANCEL_LINE, Plan, SUDO_NOPASSWD_CHECK, SUDO_PASSWORD_CHECK, plan, shell_quote,
+};
+use super::restart::{self, Restart};
 use super::{ExecEvent, JobId, RunStatus};
 use crate::config::{AuthMethod, CommandTemplate, Server, Settings};
 use crate::ssh::{
@@ -17,6 +20,8 @@ use crate::{Error, SecretKind, SecretStore};
 pub struct RunRequest {
     pub job: JobId,
     pub server: Server,
+    /// Jump hosts to go through, outermost first ([`crate::config::Config::jump_hosts`]).
+    pub jump_hosts: Vec<Server>,
     pub command: CommandTemplate,
     pub settings: Settings,
     pub known_hosts: KnownHosts,
@@ -71,14 +76,50 @@ async fn forget_secret(secrets: &Arc<SecretStore>, server: uuid::Uuid, kind: Sec
     let _ = tokio::task::spawn_blocking(move || secrets.forget(server, kind)).await;
 }
 
+/// How to reach and log in to a server.
+#[derive(Clone, Copy)]
+pub(super) struct Route<'a> {
+    pub server: &'a Server,
+    /// Jump hosts to go through, outermost first.
+    pub jump_hosts: &'a [Server],
+    pub settings: &'a Settings,
+    pub known_hosts: &'a KnownHosts,
+    pub secrets: &'a Arc<SecretStore>,
+    /// Keeps the jump hosts' connections, so all servers behind one share it.
+    pub pool: &'a SessionPool,
+}
+
+impl RunRequest {
+    pub(super) fn route(&self) -> Route<'_> {
+        Route {
+            server: &self.server,
+            jump_hosts: &self.jump_hosts,
+            settings: &self.settings,
+            known_hosts: &self.known_hosts,
+            secrets: &self.secrets,
+            pool: &self.pool,
+        }
+    }
+}
+
 /// Connects to a server and disconnects again; used by "Test connection".
 pub async fn test_connection(
     server: Server,
+    jump_hosts: Vec<Server>,
     settings: Settings,
     known_hosts: KnownHosts,
     secrets: Arc<SecretStore>,
+    pool: Arc<SessionPool>,
 ) -> RunStatus {
-    match connect(&server, &settings, known_hosts, &secrets).await {
+    let route = Route {
+        server: &server,
+        jump_hosts: &jump_hosts,
+        settings: &settings,
+        known_hosts: &known_hosts,
+        secrets: &secrets,
+        pool: &pool,
+    };
+    match connect(route).await {
         Ok(session) => {
             let _ = session.disconnect().await;
             RunStatus::Success
@@ -87,33 +128,91 @@ pub async fn test_connection(
     }
 }
 
-async fn connect(
+/// Connects to one server with its stored secret, if there is one.
+async fn login(
+    route: Route<'_>,
     server: &Server,
-    settings: &Settings,
-    known_hosts: KnownHosts,
-    secrets: &Arc<SecretStore>,
-) -> Result<Session, RunStatus> {
-    let kind = login_secret_kind(server);
-    let secret = match kind {
-        Some(kind) => get_secret(secrets, server.id, kind).await,
+    via: Option<Arc<Session>>,
+) -> crate::Result<Session> {
+    let secret = match login_secret_kind(server) {
+        Some(kind) => get_secret(route.secrets, server.id, kind).await,
         None => None,
     };
-    let used_secret = secret.is_some();
     let opts = ConnectOptions {
-        timeout: Duration::from_secs(settings.connect_timeout_secs),
-        known_hosts,
+        timeout: Duration::from_secs(route.settings.connect_timeout_secs),
+        known_hosts: route.known_hosts.clone(),
         secret,
+        via,
     };
-    match Session::connect(server, opts).await {
-        Ok(s) => Ok(s),
-        // A stored password/passphrase was wrong: forget it so the user is asked again.
-        Err(Error::Auth { .. }) if used_secret => {
-            let kind = kind.expect("secret implies kind");
-            forget_secret(secrets, server.id, kind).await;
-            Err(RunStatus::SecretRejected { kind })
+    Session::connect(server, opts).await
+}
+
+/// Connects through all jump hosts. Never deletes a stored secret.
+pub(super) async fn open(route: Route<'_>) -> crate::Result<Session> {
+    let mut retried = false;
+    loop {
+        let mut jumps: Vec<Arc<Session>> = vec![];
+        let result = async {
+            for jump in route.jump_hosts {
+                let via = jumps.last().cloned();
+                let connect = || login(route, jump, via);
+                let (session, _) =
+                    route
+                        .pool
+                        .get(jump, connect)
+                        .await
+                        .map_err(|e| Error::Jump {
+                            server: jump.id,
+                            name: jump.name.clone(),
+                            source: Box::new(e),
+                        })?;
+                jumps.push(session);
+            }
+            login(route, route.server, jumps.last().cloned()).await
         }
-        Err(e) => Err(connect_error(e)),
+        .await;
+        // A pooled connection to a jump host may have died unnoticed: once more, afresh.
+        if result.is_err() && !retried && jumps.iter().any(|j| j.is_closed()) {
+            retried = true;
+            for jump in route.jump_hosts {
+                route.pool.invalidate(jump.id).await;
+            }
+            continue;
+        }
+        return result;
     }
+}
+
+/// Like [`open`], but a stored secret that is rejected is deleted, so the user is asked
+/// again.
+async fn connect(route: Route<'_>) -> Result<Session, RunStatus> {
+    let error = match open(route).await {
+        Ok(session) => return Ok(session),
+        Err(e) => e,
+    };
+    let (server, cause) = match &error {
+        Error::Jump { server, source, .. } => (
+            route.jump_hosts.iter().find(|j| j.id == *server),
+            source.as_ref(),
+        ),
+        e => (Some(route.server), e),
+    };
+    if let (Error::Auth { .. }, Some(server)) = (cause, server)
+        && let Some(kind) = login_secret_kind(server)
+        && get_secret(route.secrets, server.id, kind).await.is_some()
+    {
+        forget_secret(route.secrets, server.id, kind).await;
+        let rejected = RunStatus::SecretRejected { kind };
+        return Err(match error {
+            Error::Jump { server, name, .. } => RunStatus::JumpHost {
+                server,
+                name,
+                problem: Box::new(rejected),
+            },
+            _ => rejected,
+        });
+    }
+    Err(connect_error(error))
 }
 
 async fn run(
@@ -130,13 +229,7 @@ async fn run(
     for attempt in 0..2 {
         let connect = || async {
             let _ = events.send(ExecEvent::Connecting { job, server }).await;
-            connect(
-                &req.server,
-                &req.settings,
-                req.known_hosts.clone(),
-                &req.secrets,
-            )
-            .await
+            connect(req.route()).await
         };
         let (session, reused) = tokio::select! {
             r = req.pool.get(&req.server, connect) => match r {
@@ -153,7 +246,7 @@ async fn run(
             _ = cancel.cancelled() => Err(Outcome::Done(RunStatus::Cancelled)),
         };
         let outcome = match prepared {
-            Ok((command, stdin)) => execute(&session, &req, &command, stdin, events, cancel).await,
+            Ok(prepared) => execute(&session, &req, prepared, events, cancel).await,
             Err(outcome) => outcome,
         };
         match outcome {
@@ -170,6 +263,20 @@ async fn run(
                 req.pool.release(server).await;
                 return status;
             }
+            Outcome::Restarting { boot_id, status } => {
+                req.pool.invalidate(server).await;
+                return tokio::select! {
+                    r = restart::wait(&req, &boot_id, events) => match r {
+                        Restart::Done => RunStatus::Success,
+                        Restart::Failed(status) => status,
+                        Restart::DidNotHappen if status != RunStatus::Success => status,
+                        Restart::DidNotHappen => RunStatus::Failed {
+                            error: "the command finished, but the server did not restart".into(),
+                        },
+                    },
+                    _ = cancel.cancelled() => RunStatus::Cancelled,
+                };
+            }
         }
     }
     unreachable!("second attempt always returns")
@@ -179,6 +286,21 @@ enum Outcome {
     Done(RunStatus),
     /// The connection died before the command started.
     Lost(String),
+    /// The command ended with `status` and the server should be restarting now.
+    Restarting {
+        boot_id: String,
+        status: RunStatus,
+    },
+}
+
+/// What exactly to run on the server.
+struct Prepared {
+    command: String,
+    stdin: Option<Vec<u8>>,
+    /// See [`Session::start`].
+    cancel_line: Option<&'static str>,
+    /// Set if the command restarts the server: the boot id before that.
+    boot_id: Option<String>,
 }
 
 impl From<Error> for Outcome {
@@ -193,13 +315,33 @@ impl From<Error> for Outcome {
 }
 
 /// Decides the exact command line (and stdin) to run, checking sudo first if needed.
-async fn prepare(
-    session: &Session,
-    req: &RunRequest,
-) -> Result<(String, Option<Vec<u8>>), Outcome> {
+async fn prepare(session: &Session, req: &RunRequest) -> Result<Prepared, Outcome> {
     let server = req.server.id;
-    Ok(match plan(&req.command) {
-        Plan::Plain(cmd) => (cmd, None),
+    let boot_id = if req.command.wait_for_restart {
+        let id = restart::boot_id(session).await?;
+        if id.is_none() {
+            let error = "nothing was run: this server doesn't tell when it was started, so \
+                         Patchbay can't wait for its restart";
+            return Err(Outcome::Done(RunStatus::Failed {
+                error: error.into(),
+            }));
+        }
+        id
+    } else {
+        None
+    };
+    // SIGTERM can't reach a command that runs as root; sudo commands watch stdin.
+    let mut cancel_line = Some(CANCEL_LINE);
+    let (command, stdin) = match plan(&req.command) {
+        Plan::Plain(cmd) => {
+            cancel_line = None;
+            (cmd, None)
+        }
+        // Already root: sudo is not needed and may not even be installed.
+        Plan::Sudo { .. } if req.server.user == "root" => {
+            cancel_line = None;
+            (format!("sh -c {}", shell_quote(&req.command.script)), None)
+        }
         Plan::Sudo {
             no_password,
             with_password,
@@ -222,21 +364,30 @@ async fn prepare(
                 }
             }
         },
+    };
+    Ok(Prepared {
+        command,
+        stdin,
+        cancel_line,
+        boot_id,
     })
 }
 
 async fn execute(
     session: &Session,
     req: &RunRequest,
-    command: &str,
-    stdin: Option<Vec<u8>>,
+    prepared: Prepared,
     events: &mpsc::Sender<ExecEvent>,
     cancel: &CancellationToken,
 ) -> Outcome {
     let (job, server) = (req.job, req.server.id);
-    // SIGTERM can't reach a command that runs as root; sudo commands watch stdin.
-    let cancel_line = req.command.sudo.then_some(CANCEL_LINE);
-    let running = match session.start(command, stdin.as_deref(), cancel_line).await {
+    let Prepared {
+        command,
+        stdin,
+        cancel_line,
+        boot_id,
+    } = prepared;
+    let running = match session.start(&command, stdin.as_deref(), cancel_line).await {
         Ok(r) => r,
         Err(e) => return e.into(),
     };
@@ -260,7 +411,15 @@ async fn execute(
     let result = running.collect(tx, cancel, timeout).await;
     let _ = forward.await;
 
-    Outcome::Done(match result {
+    // A shutdown ends the connection or kills the command, sometimes before it's done. If
+    // the server vanishes silently, the command seems to hang until its timeout.
+    let may_restart = matches!(
+        result,
+        (_, Some(Interrupt::TimedOut))
+            | (ExitStatus::Unknown | ExitStatus::Signal(_), None)
+            | (ExitStatus::Code(0 | 129..), None)
+    );
+    let status = match result {
         (_, Some(Interrupt::Cancelled)) => RunStatus::Cancelled,
         (_, Some(Interrupt::TimedOut)) => RunStatus::TimedOut,
         (ExitStatus::Code(0), None) => RunStatus::Success,
@@ -271,14 +430,27 @@ async fn execute(
         (ExitStatus::Unknown, None) => RunStatus::Failed {
             error: "connection closed without exit status".into(),
         },
-    })
+    };
+    match boot_id {
+        Some(boot_id) if may_restart => Outcome::Restarting { boot_id, status },
+        _ => Outcome::Done(status),
+    }
 }
 
-fn connect_error(e: Error) -> RunStatus {
+pub(super) fn connect_error(e: Error) -> RunStatus {
     match e {
         Error::HostKeyUnknown {
             fingerprint, key, ..
         } => RunStatus::HostKeyUnknown { fingerprint, key },
+        Error::Jump {
+            server,
+            name,
+            source,
+        } => RunStatus::JumpHost {
+            server,
+            name,
+            problem: Box::new(connect_error(*source)),
+        },
         Error::HostKeyChanged { fingerprint, .. } => RunStatus::HostKeyChanged { fingerprint },
         Error::SecretRequired { kind } => RunStatus::NeedsSecret { kind },
         Error::Auth { reason, .. } => RunStatus::AuthFailed { error: reason },

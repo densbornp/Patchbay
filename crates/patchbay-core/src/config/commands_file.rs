@@ -52,6 +52,8 @@ pub struct SharedCommand {
     pub timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub only_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wait_for_restart: bool,
 }
 
 impl From<&CommandTemplate> for SharedCommand {
@@ -64,6 +66,7 @@ impl From<&CommandTemplate> for SharedCommand {
             confirm: c.confirm,
             timeout_secs: c.timeout_secs,
             only_tags: c.only_tags.clone(),
+            wait_for_restart: c.wait_for_restart,
         }
     }
 }
@@ -80,6 +83,7 @@ impl SharedCommand {
             confirm: self.confirm,
             timeout_secs: self.timeout_secs,
             only_tags: self.only_tags,
+            wait_for_restart: self.wait_for_restart,
         }
     }
 
@@ -156,6 +160,7 @@ mod tests {
             confirm: false,
             timeout_secs: None,
             only_tags: vec![],
+            wait_for_restart: false,
         }
         .into_template()
     }
@@ -164,6 +169,7 @@ mod tests {
     fn export_and_parse_round_trip() {
         let mut c = template("Upgrade", "apt-get -y upgrade");
         c.sudo = true;
+        c.wait_for_restart = true;
         c.timeout_secs = Some(600);
         c.only_tags = vec!["debian".into()];
         let json = export(&[c.clone(), template("Uptime", "uptime")]);

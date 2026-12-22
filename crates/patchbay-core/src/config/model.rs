@@ -45,6 +45,10 @@ pub struct Settings {
     pub connect_timeout_secs: u64,
     /// Default per-command timeout; a command template may override it.
     pub command_timeout_secs: u64,
+    /// How long to wait for a server that is restarting.
+    pub restart_timeout_secs: u64,
+    /// Look for updates on all servers this often while the app is open; 0 = never.
+    pub server_check_hours: u64,
     /// Look for a new Patchbay version when the app starts.
     pub check_updates: bool,
 }
@@ -55,6 +59,8 @@ impl Default for Settings {
             max_parallel: 8,
             connect_timeout_secs: 10,
             command_timeout_secs: 1800,
+            restart_timeout_secs: 900,
+            server_check_hours: 0,
             check_updates: true,
         }
     }
@@ -74,6 +80,9 @@ pub struct Server {
     /// Free-form tags, used for grouping and bulk selection ("prod", "debian", ...).
     #[serde(default)]
     pub tags: Vec<String>,
+    /// `id` of the server to connect through (ssh's `ProxyJump`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jump_host: Option<Uuid>,
 }
 
 fn default_port() -> u16 {
@@ -112,9 +121,30 @@ pub struct CommandTemplate {
     /// Only offer this command for servers carrying one of these tags (empty = all).
     #[serde(default)]
     pub only_tags: Vec<String>,
+    /// The command restarts the server: it's done once the server is back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wait_for_restart: bool,
 }
 
 impl Config {
+    /// The servers to connect through to reach `server`, outermost first.
+    pub fn jump_hosts(&self, server: &Server) -> Result<Vec<Server>, String> {
+        let mut chain: Vec<Server> = vec![];
+        let mut next = server.jump_host;
+        while let Some(id) = next {
+            let Some(jump) = self.servers.iter().find(|s| s.id == id) else {
+                return Err(format!("the jump host of {} no longer exists", server.name));
+            };
+            if id == server.id || chain.iter().any(|s| s.id == id) {
+                return Err(format!("the jump hosts of {} form a loop", server.name));
+            }
+            next = jump.jump_host;
+            chain.push(jump.clone());
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+
     /// What a new user starts with: no servers, two example update commands.
     pub fn first_start() -> Self {
         Self {
@@ -135,6 +165,7 @@ pub fn example_commands() -> Vec<CommandTemplate> {
         confirm: false,
         timeout_secs: None,
         only_tags: vec![tag.into()],
+        wait_for_restart: false,
     };
     vec![
         example(
@@ -142,7 +173,7 @@ pub fn example_commands() -> Vec<CommandTemplate> {
             // Unattended: no questions; keep config files the admin has changed.
             "export DEBIAN_FRONTEND=noninteractive && apt-get update && \
              apt-get -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
-             upgrade -y && apt-get autoremove -y",
+             upgrade -y --with-new-pkgs && apt-get autoremove -y",
             "debian",
         ),
         example(

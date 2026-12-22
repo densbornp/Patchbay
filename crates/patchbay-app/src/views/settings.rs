@@ -1,16 +1,21 @@
 use iced::widget::{Space, button, column, container, pick_list, row, text, text_input};
 use iced::{Alignment, Element, Length, Theme};
 
-use super::dialog::frame;
+use super::dialog::{fit_window, frame, scroll_body};
 use super::ui::{self, BOLD};
 use crate::app::App;
 use crate::forms::SettingsForm;
 use crate::icons::{Icon, tinted};
 use crate::message::{Message, SettingsMsg as M};
+use crate::schedule::{INTERVALS, Interval};
 use crate::style;
 use crate::theme::{self, ThemeOption};
 
 pub fn view<'a>(app: &'a App, f: &'a SettingsForm) -> Element<'a, Message> {
+    fit_window(move |height| dialog(app, f, height))
+}
+
+fn dialog<'a>(app: &'a App, f: &'a SettingsForm, height: f32) -> Element<'a, Message> {
     let a = &app.config.appearance;
     let current = ThemeOption {
         id: a.theme.clone(),
@@ -93,8 +98,28 @@ pub fn view<'a>(app: &'a App, f: &'a SettingsForm) -> Element<'a, Message> {
                     "Command timeout (s)",
                     num("1800", &f.command_timeout, M::CommandTimeout)
                 ),
+                ui::field(
+                    "Restart timeout (s)",
+                    num("900", &f.restart_timeout, M::RestartTimeout)
+                ),
             ]
             .spacing(12),
+        ]
+        .spacing(12),
+        column![
+            ui::section("Server status"),
+            ui::field(
+                "Check all servers for updates while Patchbay is open",
+                pick_list(INTERVALS, Some(Interval(f.server_check_hours)), |i| {
+                    Message::Settings(M::ServerCheck(i.0))
+                })
+                .padding([8, 10])
+                .text_size(14)
+                .style(style::pick_list)
+                .menu_style(style::menu)
+                .width(Length::Fill),
+            ),
+            ui::muted("Shows a notification when there is something new. Never asks for passwords: store them in the keyring."),
         ]
         .spacing(12),
         updates(app, f),
@@ -109,7 +134,7 @@ pub fn view<'a>(app: &'a App, f: &'a SettingsForm) -> Element<'a, Message> {
     frame(
         Icon::Settings,
         "Settings",
-        body,
+        scroll_body(body, height),
         row![
             ui::muted("Theme changes are previewed live."),
             ui::hspace(),

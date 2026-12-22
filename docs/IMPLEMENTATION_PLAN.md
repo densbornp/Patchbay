@@ -30,6 +30,7 @@ Patchbay/
 │   │   │   ├── lib.rs
 │   │   │   ├── error.rs          # Error / Result types
 │   │   │   ├── secrets.rs        # passwords: memory + OS keyring
+│   │   │   ├── status.rs         # result of the last update check per server
 │   │   │   ├── history.rs        # past jobs as JSON, text export
 │   │   │   ├── config/
 │   │   │   │   ├── model.rs      # Config, Settings, Server, AuthMethod, CommandTemplate
@@ -179,8 +180,8 @@ and leaves the door open for a `patchbay` CLI later.
 - Output: "Copy" (current server, or whole job on the summary tab) and "Export…"
   (plain-text report via the native save dialog, `rfd`).
 - Import from `~/.ssh/config`: concrete `Host` aliases with HostName (`%h`), User,
-  Port, IdentityFile, applying wildcard/negated blocks with ssh's first-value-wins
-  rule. Already added hosts and hosts that need `ProxyJump`/`ProxyCommand` are
+  Port, IdentityFile, ProxyJump, applying wildcard/negated blocks with ssh's first-value-wins
+  rule. Already added hosts and hosts that need `ProxyCommand` are
   shown but can't be ticked.
 - Theme follows the OS light/dark setting (iced default, incl. Linux portal);
   replaced by the theme settings below.
@@ -224,6 +225,20 @@ and leaves the door open for a `patchbay` CLI later.
 - [x] Download the package for this install type, verify against `SHA256SUMS.txt`, install (AppImage swap, `pkexec dpkg/rpm`, `msiexec`, `.dmg` bundle swap), restart
 - [x] Release notes come from `CHANGELOG.md` (`scripts/changelog.sh`)
 
+### Server status & restart ✅
+- [x] Built-in commands (`exec::builtin`) with fixed ids run as normal jobs: same prompts, cancel, parallelism and output
+- [x] "Check for updates": `exec/check.sh` (apt, dnf 4 and 5, zypper, pacman, apk) prints `patchbay:key=value` lines, parsed by `status::ServerStatus`. A repository that can't be reached is an error, never "up to date". Restart needed: `/var/run/reboot-required`, `dnf needs-restarting -r`, or a newer installed kernel
+- [x] Results are kept in `status.json` next to the history; checks are not added to the history. A sudo/root command on a server marks its result as outdated
+- [x] Overview in the right panel (`views/overview.rs`), short hint in the sidebar
+- [x] `wait_for_restart` on commands (`exec/restart.rs`): done once the server answers with a different boot id. Refused logins while booting never delete a stored password and are retried slowly
+- [x] zypper, pacman (private copy of the database, never `-Sy` on the system) and apk
+- [x] Scheduled checks (`schedule.rs`) while the app is open: skipped while something runs or a dialog is open, never prompt; notification (`notify-rust`) only for news
+
+### Careful runs & jump hosts ✅
+- [x] "Try one server first" in the confirmation: `App::advance` starts waiting servers after the first success and marks them `Skipped` after a failure. An open password / host-key prompt counts as neither
+- [x] `Server::jump_host`: SSH over `direct-tcpip` through another server's pooled connection, any number of hops. Problems are reported as `RunStatus::JumpHost`; one prompt answers for all servers behind it
+- [x] `SessionPool` never closes a connection that is in use (running command or jump host)
+
 ## 5. Security considerations
 
 - **No secrets in the config file.** Only the keyring holds passwords/passphrases.
@@ -237,5 +252,5 @@ and leaves the door open for a `patchbay` CLI later.
 ## 6. Open questions
 
 1. Should single-server mode also offer a full interactive terminal (PTY)? Would need a terminal widget (e.g. `iced_term`); currently out of scope.
-2. Jump hosts / bastion (`ProxyJump`) support needed?
+2. ~~Jump hosts / bastion (`ProxyJump`) support needed?~~ Done in 1.2.0.
 3. Should command output be persisted per run (history) from the start, or only in phase 5?

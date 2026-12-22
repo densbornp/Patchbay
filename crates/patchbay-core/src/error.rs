@@ -27,6 +27,13 @@ pub enum Error {
         "HOST KEY OF {host} HAS CHANGED ({fingerprint}) – possible man-in-the-middle attack, refusing to connect"
     )]
     HostKeyChanged { host: String, fingerprint: String },
+    /// Connecting to a server's jump host failed.
+    #[error("jump host {name}: {source}")]
+    Jump {
+        server: uuid::Uuid,
+        name: String,
+        source: Box<Error>,
+    },
     /// The connection died before a command could be started.
     #[error("connection lost: {0}")]
     ConnectionLost(String),

@@ -52,6 +52,22 @@ pub fn frame<'a>(
     .into()
 }
 
+/// For long dialogs: in a small window the body scrolls, so the buttons stay visible.
+/// `view` gets the body's maximum height (see [`scroll_body`]).
+pub fn fit_window<'a>(view: impl Fn(f32) -> Element<'a, Message> + 'a) -> Element<'a, Message> {
+    /// Title bar, footer, spacing and padding of [`frame`].
+    const FRAME: f32 = 160.0;
+    iced::widget::responsive(move |size| center(view((size.height - FRAME).max(100.0))).into())
+        .into()
+}
+
+pub fn scroll_body<'a>(
+    body: impl Into<Element<'a, Message>>,
+    max_height: f32,
+) -> Element<'a, Message> {
+    container(ui::vscroll(body)).max_height(max_height).into()
+}
+
 fn footer<'a>(items: Vec<Element<'a, Message>>) -> Element<'a, Message> {
     let mut r = row![ui::hspace()].spacing(8).align_y(Alignment::Center);
     for i in items {
@@ -70,6 +86,7 @@ pub fn view<'a>(app: &'a App, dialog: &'a Dialog) -> Element<'a, Message> {
             command,
             servers,
             skipped,
+            careful,
         } => {
             let cmd = app.command(*command);
             let name = cmd.map_or("?", |c| c.name.as_str());
@@ -106,6 +123,34 @@ pub fn view<'a>(app: &'a App, dialog: &'a Dialog) -> Element<'a, Message> {
                     "Up to {} servers run at the same time.",
                     app.config.settings.max_parallel
                 )));
+                body = body.push(
+                    checkbox(*careful)
+                        .label(format!(
+                            "Try {} first, and start no more servers once one fails",
+                            app.server_name(servers[0])
+                        ))
+                        .size(15)
+                        .text_size(13)
+                        .on_toggle(Message::SetCareful),
+                );
+            }
+            // Restarting a jump host cuts the connections of the servers behind it.
+            let jump = servers.iter().find(|&&j| {
+                servers.iter().filter_map(|&s| app.server(s)).any(|s| {
+                    app.config
+                        .jump_hosts(s)
+                        .is_ok_and(|chain| chain.iter().any(|h| h.id == j))
+                })
+            });
+            if let Some(&jump) = jump.filter(|_| cmd.is_some_and(|c| c.wait_for_restart)) {
+                body = body.push(ui::banner(
+                    Icon::Alert,
+                    format!(
+                        "Other selected servers are reached through {}. Better restart it on its own.",
+                        app.server_name(jump)
+                    ),
+                    |t: &Theme| t.palette().warning,
+                ));
             }
             if !skipped.is_empty() {
                 let names = skipped
@@ -189,6 +234,7 @@ pub fn view<'a>(app: &'a App, dialog: &'a Dialog) -> Element<'a, Message> {
             input,
             retry,
             remember,
+            ..
         } => {
             let what = kind.label();
             let mut body = column![].spacing(12);

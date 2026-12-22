@@ -19,6 +19,7 @@ struct ConnKey {
     port: u16,
     user: String,
     auth: String,
+    jump_host: Option<Uuid>,
 }
 
 impl ConnKey {
@@ -33,6 +34,7 @@ impl ConnKey {
             port: s.port,
             user: s.user.clone(),
             auth,
+            jump_host: s.jump_host,
         }
     }
 }
@@ -41,6 +43,14 @@ struct Pooled {
     session: Arc<Session>,
     key: ConnKey,
     last_used: Instant,
+}
+
+impl Pooled {
+    /// Someone else holds the session: a command is running on it, or it is the jump
+    /// host of another open connection. It must not be closed then.
+    fn in_use(&self) -> bool {
+        Arc::strong_count(&self.session) > 1
+    }
 }
 
 type Slot = Arc<Mutex<Option<Pooled>>>;
@@ -103,7 +113,7 @@ impl SessionPool {
         let mut entry = slot.lock().await;
         let key = ConnKey::of(server);
         if let Some(p) = entry.as_mut() {
-            let fresh = self.idle_timeout.is_some_and(|t| p.last_used.elapsed() < t);
+            let fresh = p.in_use() || self.idle_timeout.is_some_and(|t| p.last_used.elapsed() < t);
             if fresh && p.key == key && !p.session.is_closed() {
                 p.last_used = Instant::now();
                 return Ok((p.session.clone(), true));
@@ -141,7 +151,8 @@ impl SessionPool {
         }
     }
 
-    /// Closes connections idle for longer than the timeout. Busy slots are skipped.
+    /// Closes connections idle for longer than the timeout. Connections in use are kept,
+    /// however long the command takes.
     pub fn evict_idle(&self) -> usize {
         let Some(timeout) = self.idle_timeout else {
             return 0;
@@ -152,10 +163,9 @@ impl SessionPool {
             let Ok(mut entry) = slot.try_lock() else {
                 continue;
             };
-            if entry
-                .as_ref()
-                .is_some_and(|p| p.last_used.elapsed() >= timeout || p.session.is_closed())
-            {
+            if entry.as_ref().is_some_and(|p| {
+                (p.last_used.elapsed() >= timeout && !p.in_use()) || p.session.is_closed()
+            }) {
                 close_in_background(entry.take().unwrap().session);
                 evicted += 1;
             }

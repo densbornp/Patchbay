@@ -3,6 +3,7 @@
 use iced::widget::{button, checkbox, column, container, row, text, text_input};
 use iced::{Alignment, Element, Length, Theme};
 
+use super::output::needs_attention;
 use super::ui::{self, BOLD};
 use crate::app::{App, RunPhase};
 use crate::icons::{Icon, tinted};
@@ -118,12 +119,19 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 format!(":{}", s.port)
             }
         );
-        let info = column![
+        let detail = match s.jump_host.and_then(|j| app.server(j)) {
+            Some(jump) => format!("{detail} via {}", jump.name),
+            None => detail,
+        };
+        let mut info = column![
             text(&s.name).size(14).font(BOLD),
             ui::muted(detail).size(12),
         ]
         .spacing(1)
         .width(Length::Fill);
+        if let Some(todo) = app.status.get(&id).and_then(super::overview::short) {
+            info = info.push(text(todo).size(12).style(text::warning));
+        }
         let row_content = row![
             checkbox(app.selected.contains(&id))
                 .size(15)
@@ -255,16 +263,13 @@ fn status_color(app: &App, server: uuid::Uuid) -> impl Fn(&Theme) -> iced::Color
     }
     let s = match app.job.as_ref().and_then(|j| j.runs.get(&server)) {
         None => S::None,
+        Some(r) if r.is_skipped() => S::None,
         Some(r) => match &r.phase {
-            RunPhase::Queued | RunPhase::Connecting | RunPhase::Running => S::Busy,
+            RunPhase::Queued | RunPhase::Connecting | RunPhase::Running | RunPhase::Restarting => {
+                S::Busy
+            }
             RunPhase::Done(RunStatus::Success, _) => S::Ok,
-            RunPhase::Done(
-                RunStatus::HostKeyUnknown { .. }
-                | RunStatus::NeedsSecret { .. }
-                | RunStatus::SecretRejected { .. }
-                | RunStatus::Cancelled,
-                _,
-            ) => S::Attention,
+            RunPhase::Done(status, _) if needs_attention(status) => S::Attention,
             RunPhase::Done(..) => S::Bad,
         },
     };
