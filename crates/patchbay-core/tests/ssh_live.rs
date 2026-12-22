@@ -576,10 +576,17 @@ async fn cancel_terminates_sudo_commands() {
             )),
             "{events:#?}"
         );
-        assert!(
-            !Path::new("/proc").join(pid.trim()).exists(),
-            "the script's child is still running"
-        );
+        let gave_up = |e: &ExecEvent| matches!(e, ExecEvent::Output { line: OutputLine::Stderr(l), .. } if l.starts_with("[Patchbay]"));
+        assert!(!events.iter().any(gave_up), "did not stop in time");
+        // A killed process stays visible until its parent has collected it.
+        let process = Path::new("/proc").join(pid.trim());
+        for _ in 0..100 {
+            if !process.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!process.exists(), "the script's child is still running");
     }
 }
 
